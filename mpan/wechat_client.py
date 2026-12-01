@@ -38,6 +38,7 @@ from .contracts import (
 )
 
 TOKEN_URL = "https://api.weixin.qq.com/cgi-bin/token"
+QUOTA_URL = "https://api.weixin.qq.com/cgi-bin/openapi/quota/get"
 API_BASE = "https://api.weixin.qq.com/datacube/{name}"
 
 # token 失效类错误：刷新后重试一次
@@ -413,6 +414,29 @@ class MockClient:
             return []
         row = self._fans_cumulate.get(date)
         return [row.model_copy()] if row else []
+
+
+def get_api_quota(appid: str, secret: str, cgi_paths: List[str]) -> Dict[str, Dict[str, int]]:
+    """查询各接口的当日配额（官方 getApiQuota）：{cgi_path: {daily_limit, used, remain}}。
+
+    查询失败 / 接口不在配额体系（如 getarticletotaldetail，errcode 76021）时该路径不出现
+    在返回值里；整体网络异常返回 {}，调用方自行兜底。
+    """
+    out: Dict[str, Dict[str, int]] = {}
+    try:
+        tok = requests.get(TOKEN_URL, params={
+            "grant_type": "client_credential", "appid": appid, "secret": secret,
+        }, timeout=15).json().get("access_token")
+        if not tok:
+            return out
+        for path in cgi_paths:
+            r = requests.post(QUOTA_URL, params={"access_token": tok},
+                              json={"cgi_path": path}, timeout=15).json()
+            if int(r.get("errcode") or 0) == 0 and isinstance(r.get("quota"), dict):
+                out[path] = r["quota"]
+    except Exception:
+        return out
+    return out
 
 
 def make_client(account_name: str, appid: str, secret: str, mock: bool,

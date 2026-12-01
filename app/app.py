@@ -672,6 +672,43 @@ if nav == NAV[5]:
                   help=f"含延迟 {len(delayed_shards)} 天；空日 {len(empty_shards)} 天")
         c5.metric("正文失败 / 死信", f"{n_body_fail} / {n_dead}",
                   help="死信不再重试，可在管理面板重置")
+        # v0.1.7：接口每日配额显示（getApiQuota）+ 45009 配额耗尽警示
+        if not _is_mock(acc_name):
+            acc_cfg = next((a for a in CONF.get("accounts", []) if a.get("name") == acc_name), {})
+            if str(acc_cfg.get("appid", "") or "").strip() and str(acc_cfg.get("secret", "") or "").strip():
+                from mpan.wechat_client import get_api_quota
+                quota = get_api_quota(acc_cfg.get("appid", ""), acc_cfg.get("secret", ""),
+                                      ["/datacube/getarticletotaldetail",
+                                       "/datacube/getarticletotal",
+                                       "/datacube/getusersummary",
+                                       "/datacube/getusercumulate"])
+                if quota:
+                    st.divider()
+                    st.caption("**接口每日配额**（每接口独立计数，每日 0 点重置）")
+                    qc1, qc2, qc3, qc4 = st.columns(4)
+                    label_map = {"/datacube/getarticletotaldetail": "文章数据",
+                                 "/datacube/getarticletotal": "文章数据(基础)",
+                                 "/datacube/getusersummary": "粉丝增减",
+                                 "/datacube/getusercumulate": "累计粉丝"}
+                    for qc, (path, qq) in zip([qc1, qc2, qc3, qc4], quota.items()):
+                        remain, used, limit = qq.get("remain", 0), qq.get("used", 0), qq.get("daily_limit", 0)
+                        qc.metric(label_map.get(path, path), f"{used}/{limit}",
+                                  delta=f"剩 {remain}", delta_color="off" if remain <= limit * 0.1 else "normal",
+                                  help="已用/当日限额；剩余 ≤10% 标黄")
+                else:
+                    st.caption("接口配额查询暂不可用")
+        # 45009 警示：最近失败分片错误含 45009
+        s45009 = session()
+        try:
+            n_45009 = (s45009.query(SyncShard)
+                       .filter(SyncShard.account_id == acc_id,
+                               SyncShard.last_error.contains("45009")).count())  # noqa: E712
+        finally:
+            s45009.close()
+        if n_45009:
+            st.error(f"检测到 {n_45009} 天的数据拉取因「接口每日配额耗尽（45009）」失败："
+                     f"今日剩余拉取将无法成功，每日 0 点自动恢复后点击「从起点全量补齐」即可补齐；"
+                     f"紧急可在公众平台后台手动清零调用次数（每月 10 次）。")
         st.caption(f"账号：{_disp(acc_name)} · {'模拟数据' if _is_mock(acc_name) else '真实接口'} · 文章 {n_art} 篇"
                    + (f" · 延迟粉丝日 {delayed_fans} 天" if delayed_fans else ""))
         if last and last.message:
