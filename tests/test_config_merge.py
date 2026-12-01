@@ -35,6 +35,25 @@ def test_settings_llm_and_sync_merge(tmp_path, monkeypatch):
     assert conf2["llm"]["enabled"] is False
 
 
+def test_settings_only_account_injected(tmp_path, monkeypatch):
+    """面板新增的账号（settings 来源，config.toml 没有）注入 conf["accounts"]。"""
+    monkeypatch.setenv("MPAN_ROOT", str(tmp_path))
+    (tmp_path / "config.toml").write_text(
+        '[[accounts]]\nname = "示例账号"\nmock = true\n', encoding="utf-8")
+    d = tmp_path / "data"
+    d.mkdir(exist_ok=True)
+    (d / "settings.json").write_text(json.dumps({
+        "accounts": {"二号机": {"appid": "wx9", "mock": False, "display_name": "二号公众号"}},
+    }, ensure_ascii=False), encoding="utf-8")
+    from mpan.config import load_config
+    conf = load_config()
+    names = [a["name"] for a in conf["accounts"]]
+    assert names == ["示例账号", "二号机"]  # config.toml 账号在前，settings 注入在后
+    inj = conf["accounts"][1]
+    assert inj["appid"] == "wx9" and inj["mock"] is False
+    assert inj["display_name"] == "二号公众号"
+
+
 def test_config_toml_as_directory_falls_back(tmp_path, monkeypatch):
     """Docker 挂载陷阱：config.toml 是目录 → 不抛异常，回退默认 Mock 配置并提示。"""
     monkeypatch.setenv("MPAN_ROOT", str(tmp_path))

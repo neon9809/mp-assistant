@@ -419,6 +419,97 @@ def render_admin_dialog(acc_name: str, conf: dict):
          "专题榜单", "报告导出"])
 
     with t1:
+        st.caption("账号来自 config.toml 的 [[accounts]]，或在下方新增（保存到 settings.json）。"
+                   "数据按账号隔离；顶部账号切换器在多账号时出现。")
+        accounts_all = load_config().get("accounts", [])
+        for a in accounts_all:
+            flags = []
+            if a.get("mock"):
+                flags.append("模拟")
+            if str(a.get("secret", "") or "").strip():
+                flags.append("Secret 已配置")
+            if str(a.get("appid", "") or "").strip():
+                flags.append("AppID 已配置")
+            st.caption(f"• **{a['name']}**" + (f"（{'，'.join(flags)}）" if flags else ""))
+        st.divider()
+        st.subheader("新增账号")
+        n_name = st.text_input("内部名（唯一标识；凭据/任务按它匹配，建议用英文或拼音）",
+                               key="acc_new_name")
+        n_disp = st.text_input("显示名称（看板显示的别名，可留空）", key="acc_new_disp")
+        nc1, nc2 = st.columns(2)
+        with nc1:
+            n_appid = st.text_input("AppID", key="acc_new_appid")
+        with nc2:
+            n_secret = st.text_input("AppSecret", type="password", key="acc_new_secret")
+        n_mock = st.toggle("使用模拟数据", value=False, key="acc_new_mock",
+                           help="开启后不调用微信接口、使用确定性模拟数据")
+        if st.button("新增账号", type="primary", key="acc_new_go"):
+            nm = n_name.strip()
+            if not nm:
+                st.error("请填写内部名")
+            elif nm in {a["name"] for a in accounts_all}:
+                st.error("内部名已存在")
+            else:
+                acc_vals = {"appid": n_appid.strip(), "mock": n_mock,
+                            "display_name": n_disp.strip()}
+                if n_secret.strip():
+                    acc_vals["secret"] = n_secret.strip()
+                s = load_settings()
+                s.setdefault("accounts", {})[nm] = acc_vals
+                save_settings(s)
+                from mpan.db import ensure_account
+                ensure_account(nm, n_appid.strip(), n_mock)  # 建 DB 行，账号立即出现在看板下拉
+                audit_log("account-create", f"{nm} mock={n_mock}")
+                st.cache_data.clear()
+                st.success(f"已新增账号「{nm}」。切到该账号后，在「数据起点与同步」页拉取数据。")
+                st.rerun()
+        st.divider()
+        st.subheader("删除账号")
+        st.caption("仅可删除在面板新增（settings.json 来源）且没有文章数据的账号；"
+                   "config.toml 里定义的账号请在配置文件中管理。")
+        from mpan.config import toml_account_names
+        deletable = sorted(set(load_settings().get("accounts") or {}) - toml_account_names())
+        if deletable:
+            del_name = st.selectbox("选择要删除的账号", deletable, key="acc_del_pick")
+            from mpan.db import Account as _Ad
+            from mpan.db import Article as _Ard
+            s_del = session()
+            try:
+                row_del = s_del.query(_Ad).filter_by(name=del_name).first()
+                n_art_del = (s_del.query(_Ard).filter_by(account_id=row_del.id).count()
+                             if row_del else 0)
+            finally:
+                s_del.close()
+            if n_art_del:
+                st.caption(f"该账号已有 {n_art_del} 篇文章数据，不能删除（防止误删历史）")
+            elif st.button("删除账号", key="acc_del_go"):
+                s = load_settings()
+                s.setdefault("accounts", {}).pop(del_name, None)
+                save_settings(s)
+                db_removed = True
+                if row_del:
+                    s_del = session()
+                    try:
+                        s_del.query(_Ad).filter_by(id=row_del.id).delete()
+                        s_del.commit()
+                    except Exception as e:
+                        s_del.rollback()
+                        db_removed = False
+                        st.error(f"配置已移除，但数据库账号存在关联数据（粉丝/分片/同步记录等），"
+                                 f"账号行未能删除：{e}")
+                    finally:
+                        s_del.close()
+                if db_removed:
+                    audit_log("account-delete", del_name)
+                    st.cache_data.clear()
+                    st.success(f"已删除账号「{del_name}」")
+                else:
+                    audit_log("account-delete-partial", del_name)
+                st.rerun()
+        else:
+            st.caption("暂无可删除的账号")
+        st.divider()
+        st.subheader("编辑当前账号（" + acc_name + "）")
         disp = st.text_input("显示名称（看板各处显示的别名，留空则显示内部名）",
                              value=str(cfg.get("display_name", "") or ""), key="acc_disp")
         appid = st.text_input("AppID", value=str(cfg.get("appid", "")))

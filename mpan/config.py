@@ -149,6 +149,14 @@ def load_config() -> Dict[str, Any]:
         for cfg in conf["accounts"]:
             if cfg.get("name") == name:
                 cfg.update(ov)
+                break
+        else:
+            # v0.1.4 多账号 UI：管理面板新增的账号（settings.json 来源，config.toml 没有）
+            # 注入生效——凭据、显示名、mock 全部以 settings 为准。
+            acc = {"name": name, "appid": "", "secret": "", "mock": False}
+            if isinstance(ov, dict):
+                acc.update(ov)
+            conf["accounts"].append(acc)
     # v0.1.2：sync/admin/llm 改为「config.toml 为底、settings.json 覆盖」的三段合并，
     # 此前 sync 整体替换会抹掉 config.toml 里的 [sync]，llm 则完全不被合并（面板保存刷新即丢）。
     conf["sync"] = {**(conf.get("sync") or {}), **(over.get("sync") or {})}
@@ -163,6 +171,19 @@ def load_config() -> Dict[str, Any]:
     if not conf["accounts"]:
         conf["accounts"].append({"name": "模拟公众号", "appid": "", "secret": "", "mock": True})
     return conf
+
+
+def toml_account_names() -> set:
+    """config.toml 里 [[accounts]] 定义的账号名集合（区别于面板新增的 settings 来源账号）。"""
+    path = _root() / "config.toml"
+    try:
+        if path.is_file():
+            user = tomllib.loads(path.read_text(encoding="utf-8"))
+            return {str(a.get("name", "")).strip() for a in user.get("accounts", [])
+                    if str(a.get("name", "")).strip()}
+    except Exception:
+        pass
+    return set()
 
 
 def sync_start(conf: Dict[str, Any]) -> dt.date:
