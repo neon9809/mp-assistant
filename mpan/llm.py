@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any, Dict, List, Optional
 
 import requests
@@ -169,3 +170,50 @@ def classify_titles(titles: List[str]) -> Optional[Dict[str, str]]:
         global LAST_ERROR  # noqa: F841
         LAST_ERROR = f"LLM 分类输出解析失败: {e}"[:200]
         return None
+
+
+def suggest_lexicon(samples: List[Dict[str, str]], current_words: List[str],
+                    timeout: int = 90) -> Optional[List[str]]:
+    """LLM 分析文章样本 → 建议补充的领域词表（本校专属词，供中文分词使用）。
+
+    samples=[{title, excerpt}]；current_words 为现有词表（避免重复建议）。
+    返回清洗后的新词列表（≤40 词）；调用 / 解析失败返回 None（LAST_ERROR 说明原因）。
+    """
+    global LAST_ERROR
+    if not samples:
+        LAST_ERROR = "没有可分析的文章样本"
+        return None
+    cur = "、".join(dict.fromkeys(current_words))[:600]
+    user = (
+        "下面是某高校公众号的推文样本（标题｜正文片段）。请提炼「本校专属领域词」：\n"
+        "校名与简称、校区/地标名、特色学科方向、校内机构与平台名、品牌活动与栏目名、"
+        "高频专有名词等，供中文分词器使用，保证这些词不被切碎。\n"
+        "要求：每词 2-8 个汉字、名词性、具体专有（不要「毕业」「学习」这类通用词）；\n"
+        f"不要与现有词表重复：{cur}\n"
+        "最多 40 词，按重要性排序。只输出 JSON，不要任何多余文字：{\"词\": [\"…\", \"…\"]}\n\n"
+        + "\n".join(f"· {s['title'][:60]}｜{(s.get('excerpt') or '')[:100]}" for s in samples)
+    )
+    text = _chat(_conf(), [{"role": "system", "content": SYSTEM_BASE},
+                           {"role": "user", "content": user}], timeout=timeout)
+    if not text:
+        return None
+    try:
+        start, end = text.find("{"), text.rfind("}")
+        data = json.loads(text[start:end + 1])
+        raw = [str(w).strip() for w in data.get("词", [])]
+    except Exception as e:
+        LAST_ERROR = f"输出解析失败: {e}"[:200]
+        return None
+    cjk = re.compile(r"^[\u4e00-\u9fff]{2,8}$")
+    generic = {"毕业", "学习", "活动", "老师", "同学", "学校", "大学", "开展",
+               "举行", "顺利", "工作", "学生", "新生", "本次", "相关"}
+    out: List[str] = []
+    for w in raw:
+        if cjk.match(w) and w not in current_words and w not in generic and w not in out:
+            out.append(w)
+        if len(out) >= 40:
+            break
+    if not out:
+        LAST_ERROR = "LLM 未给出有效新词"
+        return None
+    return out

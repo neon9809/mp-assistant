@@ -438,6 +438,53 @@ def render_admin_dialog(acc_name: str, conf: dict):
             st.cache_data.clear()
             st.success(f"已保存 {len(ws)} 个自定义词（与内置通用词表合并生效）")
 
+        # LLM 优化词表：凭据与 LLM 都配置好后显示；手动触发一次，
+        # 由 LLM 分析库内文章提炼本校专属词（后续每日同步/分类自动沿用，无需重复生成）。
+        llm_cfg = load_config().get("llm", {}) or {}
+        creds_ok = (bool(str(cfg.get("appid", "") or "").strip())
+                    and bool(str(cfg.get("secret", "") or "").strip()))
+        llm_ok = bool(llm_cfg.get("enabled") and llm_cfg.get("api_key"))
+        if creds_ok and llm_ok:
+            st.divider()
+            if st.button("使用 LLM 优化关键词表", type="primary", key="llm_lex_go"):
+                import mpan.llm as _mllm
+                from mpan.db import Account as _A2
+                from mpan.db import Article as _Art2
+                from mpan.db import session as _sess
+                from mpan.llm import configure as _llmconf
+                from mpan.llm import suggest_lexicon
+                s_x = _sess()
+                try:
+                    acc_row_x = s_x.query(_A2).filter_by(name=acc_name).first()
+                    n_x = (s_x.query(_Art2).filter_by(account_id=acc_row_x.id).count()
+                           if acc_row_x else 0)
+                finally:
+                    s_x.close()
+                if n_x < 10:
+                    st.warning(f"等待初始拉取文章完成（当前 {n_x} 篇）——同步完成后再来生成词表")
+                else:
+                    with st.spinner(f"LLM 正在分析最近 {min(n_x, 120)} 篇文章…"):
+                        s_x = _sess()
+                        try:
+                            arts_x = (s_x.query(_Art2)
+                                      .filter_by(account_id=acc_row_x.id)
+                                      .order_by(_Art2.publish_date.desc())
+                                      .limit(120).all())
+                        finally:
+                            s_x.close()
+                        samples = [{"title": a.title, "excerpt": (a.body_text or "")[:100]}
+                                   for a in arts_x]
+                        _llmconf(llm_cfg)
+                        words_x = suggest_lexicon(samples, custom_lexicon())
+                    if words_x:
+                        save_custom_lexicon(list(dict.fromkeys(custom_lexicon() + words_x)))
+                        audit_log("llm-lexicon", f"+{len(words_x)} 词")
+                        st.cache_data.clear()
+                        st.success("已合并生效，新增 "
+                                   + f"{len(words_x)} 词：" + "、".join(words_x))
+                    else:
+                        st.error(f"LLM 调用失败：{_mllm.LAST_ERROR}")
+
     with t3:
         start = st.date_input("数据拉取起点", value=sync_start(conf))
         if st.button("保存起点", key="save_start"):
@@ -590,6 +637,67 @@ def render_admin_dialog(acc_name: str, conf: dict):
                     logout(conf, acc_name)
         if not gate_configured(conf):
             st.caption("未配置验证方式，暂不生效")
+
+        st.divider()
+        st.subheader("TOTP 动态验证码")
+        import pyotp
+        cur_totp = str((conf.get("auth") or {}).get("totp_secret", "") or "").replace(" ", "")
+        if cur_totp:
+            st.caption("已绑定：看板登录需输入验证器 App 的 6 位动态码。换手机请先解除再重新绑定。")
+            st.caption("解除后若无管理员密码 / 访问密码，看板将处于无保护状态，请确认后再操作。")
+            if st.button("解除绑定", key="totp_unbind"):
+                s = load_settings()
+                s.setdefault("auth", {})["totp_secret"] = ""
+                save_settings(s)
+                audit_log("unbind-totp", acc_name)
+                st.cache_data.clear()
+                st.success("已解除绑定")
+                st.rerun()
+        else:
+            st.caption("未绑定。建议先设置管理员密码，再绑定 TOTP。绑定后看板登录需输入"
+                       "验证器 App（Google Authenticator / 1Password 等）的 6 位动态码，立即生效。")
+            if st.button("生成绑定密钥", type="primary", key="totp_gen"):
+                st.session_state["totp_new_secret"] = pyotp.random_base32()
+                st.session_state.pop("totp_code", None)
+            new_sec = str(st.session_state.get("totp_new_secret", "") or "")
+            if new_sec:
+                import io as _io
+
+                import qrcode
+                uri = pyotp.TOTP(new_sec).provisioning_uri(name=acc_name, issuer_name="mp-assistant")
+                qr = qrcode.QRCode(box_size=4, border=2)
+                qr.add_data(uri)
+                qr.make()
+                buf = _io.BytesIO()
+                qr.make_image().save(buf, format="PNG")
+                c_qr, c_key = st.columns([1, 1.4])
+                with c_qr:
+                    st.image(buf.getvalue(), caption="验证器 App 扫码")
+                with c_key:
+                    st.caption("无法扫码时手动录入密钥：")
+                    st.code(new_sec)
+                    st.caption("otpauth URI：")
+                    st.code(uri)
+                code_in = st.text_input("输入 App 当前显示的 6 位动态码确认绑定",
+                                        max_chars=6, key="totp_code")
+                cb1, cb2 = st.columns([1, 1])
+                with cb1:
+                    if st.button("确认绑定", type="primary", key="totp_confirm"):
+                        if pyotp.TOTP(new_sec).verify(str(code_in).strip(), valid_window=1):
+                            s = load_settings()
+                            s.setdefault("auth", {})["totp_secret"] = new_sec
+                            save_settings(s)
+                            audit_log("bind-totp", acc_name)
+                            st.cache_data.clear()
+                            st.session_state.pop("totp_new_secret", None)
+                            st.success("绑定成功，立即生效")
+                            st.rerun()
+                        else:
+                            st.error("验证码不对或已过期，请重试")
+                with cb2:
+                    if st.button("取消", key="totp_cancel"):
+                        st.session_state.pop("totp_new_secret", None)
+                        st.rerun()
 
     # ---------------------------------------------------------------- LLM 配置（v0.5.4）
     with t_llm:

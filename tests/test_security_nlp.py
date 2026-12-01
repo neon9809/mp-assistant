@@ -138,3 +138,45 @@ def test_rate_limiter_locks():
     assert rl.check() is not None  # 达到上限，锁定
     rl.reset()
     assert rl.check() is None
+
+
+# ---------------------------------------------------------------- v0.1.1 TOTP 绑定 + LLM 词表
+def test_totp_bind_flow(tmp_path):
+    """面板绑定流的数据层：写 settings → 门禁生效 → verify_totp 通过。"""
+    import sys
+
+    import pyotp
+    from conftest import PROJECT_ROOT
+
+    app_dir = str(PROJECT_ROOT / "app")
+    if app_dir not in sys.path:
+        sys.path.insert(0, app_dir)
+    from admin_ui import gate_configured, verify_totp  # noqa: E402
+
+    from mpan.config import load_config, load_settings, save_settings
+
+    assert not gate_configured(load_config())
+    secret = pyotp.random_base32()
+    s = load_settings()
+    s.setdefault("auth", {})["totp_secret"] = secret
+    save_settings(s)
+    conf = load_config()
+    assert gate_configured(conf)
+    assert verify_totp(secret, pyotp.TOTP(secret).now())
+    assert not verify_totp(secret, "000000")
+
+
+def test_suggest_lexicon_cleans_and_merges(monkeypatch):
+    """LLM 词表建议：JSON 解析、清洗（中文/长度/通用词/现有词去重）。"""
+    import mpan.llm as mllm
+
+    fake = '{"词": ["深地探测", "地球科学", "学习", "a", "校园开放日", "校史馆", "未来学院"]}'
+    monkeypatch.setattr(mllm, "_chat", lambda conf, msgs, timeout=90: fake)
+    out = mllm.suggest_lexicon([{"title": "t", "excerpt": "e"}], ["地球科学"])
+    # 通用词 / 非中文 / 现有词被过滤；校园开放日已在内置词表也会重复吗——current_words 只传了地球科学，
+    # 校园开放日不在 current_words 会保留（内置词表去重由前端合并层 dict.fromkeys 处理）
+    assert "深地探测" in out and "校史馆" in out and "未来学院" in out
+    assert "学习" not in out and "a" not in out and "地球科学" not in out
+    monkeypatch.setattr(mllm, "_chat", lambda conf, msgs, timeout=90: None)
+    assert mllm.suggest_lexicon([{"title": "t"}], []) is None
+    assert mllm.suggest_lexicon([], []) is None  # 空样本直接拒绝

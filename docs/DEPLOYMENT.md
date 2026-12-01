@@ -102,12 +102,19 @@ api_key = ""             # 建议只在管理面板保存
 
 ## 6. 安全初始化（公网暴露前必读）
 
-```bash
-# 1. 管理员密码（Argon2 存储，独立于看板访问密码）
-python -m mpan.ingest admin-passwd
+推荐全程网页操作（无需改配置、无需重启容器）：
 
-# 2. 生成 TOTP 密钥（填入管理面板「安全」页或 config.toml [auth].totp_secret，用验证器 App 扫码/录入）
-python -c "import pyotp; print(pyotp.random_base32())"
+1. 打开看板（首次未配置认证时可直接进入）→ 管理 → 安全 → **设置管理员密码**（≥8 位）；
+2. 管理 → 安全 → **TOTP 动态验证码** → 「生成绑定密钥」→ 验证器 App
+   （Google Authenticator / 1Password 等）扫码或手动录入 → 输入 App 当前 6 位动态码
+   确认 → **立即生效**（写入 settings.json，登录门随即开启）；
+3. 受保护页面保持默认（全部页面受保护）；换手机先「解除绑定」再重新绑定。
+
+命令行备用方式：
+
+```bash
+python -c "import pyotp; print(pyotp.random_base32())"   # 生成密钥
+# 填入 config.toml [auth].totp_secret（容器部署需重启生效），验证器 App 手动录入该密钥
 ```
 
 - **必须**：HTTPS 反向代理（Caddy/Nginx）+ TOTP 登录 + `debug_noauth = false`；
