@@ -1,0 +1,199 @@
+"""配置加载：读取项目根目录 config.toml；不存在时全部回退为 mock 默认值。
+
+v0.5 变更：
+- settings.json / 排除词等写操作改为同目录临时文件 + os.replace 原子落盘，权限 0600（P1-12）；
+- 管理员敏感操作统一走 audit_log() 留痕（P1-12）；
+- MPAN_DB_URL / MPAN_ROOT 环境变量可覆盖库与项目根（测试、多部署）。
+
+v0.5.1（审计 P1-7 / P2）：
+- settings.json 解析失败不再静默返回 {}（那会让管理员密码「消失」、起点回退到硬编码默认），
+  而是把坏文件改名为 settings.json.corrupt-<时间戳> 保留证据、写审计日志，并通过
+  load_config()["settings_error"] 告知看板亮红；
+- sync_start 默认起点改为 constants.DATA_ORIGIN（2025-11-01，官方逐篇数据起点），不再是孤立的 2026-01-01；
+- audit.log 超过 5 MB 自动轮转为 audit.log.1（只保留一代）。
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import tempfile
+from pathlib import Path
+from typing import Any, Dict, List
+
+from .constants import DATA_ORIGIN, PAGES
+
+try:
+    import tomllib  # Python >= 3.11
+except ModuleNotFoundError:  # pragma: no cover
+    import tomli as tomllib  # type: ignore
+
+ROOT = Path(os.environ.get("MPAN_ROOT") or Path(__file__).resolve().parent.parent)
+AUDIT_LOG_MAX_BYTES = 5 * 1024 * 1024
+
+
+class SettingsCorrupted(RuntimeError):
+    """settings.json 不是合法 JSON；坏文件已改名保留，调用方应提示用户。"""
+
+
+def _root() -> Path:
+    """动态项目根：MPAN_ROOT 每次读取（测试进程内切换环境安全）。"""
+    return Path(os.environ.get("MPAN_ROOT") or Path(__file__).resolve().parent.parent)
+
+
+def _settings_path() -> Path:
+    return _root() / "data" / "settings.json"
+
+
+def _audit_path() -> Path:
+    return _root() / "data" / "audit.log"
+
+
+_DEFAULTS: Dict[str, Any] = {
+    "app": {"db_url": "sqlite:///data/mpan.db"},
+    "accounts": [],
+    "llm": {"enabled": False, "base_url": "", "api_key": "", "model": ""},
+    "fetch": {"body_delay_seconds": 3},
+    "periods": {},
+    "auth": {"totp_secret": "", "password": "", "debug_noauth": False,
+             "totp_pages": list(PAGES)},   # v0.5.2：需要验证才可见的页面，默认全部；v0.5.3：session_hours 由信任令牌策略取代
+}
+
+
+def load_settings() -> Dict[str, Any]:
+    """管理员在页面上改的配置，落在 data/settings.json（优先于 config.toml）。
+
+    文件损坏时抛 SettingsCorrupted（坏文件已改名保留）。调用方若希望「容错继续」，
+    用 load_config()——它会把错误放进 conf["settings_error"]。
+    """
+    path = _settings_path()
+    if not path.exists():
+        return {}
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as e:
+        bad = path.with_name(f"{path.name}.corrupt-{dt.datetime.now():%Y%m%d-%H%M%S}")
+        try:
+            os.replace(path, bad)
+        except OSError:
+            pass
+        audit_log("settings-corrupt", f"settings.json 解析失败，已改名保留为 {bad.name}: {e}")
+        raise SettingsCorrupted(f"settings.json 已损坏（{e}），原文件保留为 {bad.name}；"
+                                "当前按 config.toml 运行，请到管理面板重新保存凭据/起点") from e
+
+
+def atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
+    """同目录临时文件 + fsync + os.replace：写坏一半不会丢旧配置（P1-12）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def save_settings(data: Dict[str, Any]) -> None:
+    atomic_write_text(_settings_path(), json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def audit_log(action: str, detail: str = "") -> None:
+    """管理员敏感操作留痕：一行一事件，含本地时间。失败不影响主流程。超过 5 MB 轮转。"""
+    try:
+        path = _audit_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists() and path.stat().st_size > AUDIT_LOG_MAX_BYTES:
+            os.replace(path, path.with_name(path.name + ".1"))
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"{dt.datetime.now().isoformat(timespec='seconds')}\t{action}\t{detail}\n")
+    except Exception:
+        pass
+
+
+def load_config() -> Dict[str, Any]:
+    path = _root() / "config.toml"
+    conf: Dict[str, Any] = {k: dict(v) if isinstance(v, dict) else v for k, v in _DEFAULTS.items()}
+    conf["accounts"] = []
+    conf["periods"] = {}
+    conf["settings_error"] = ""
+    if path.exists():
+        user = tomllib.loads(path.read_text(encoding="utf-8"))
+        for key, val in user.items():
+            conf[key] = val
+    # settings.json 覆盖（凭据 / 同步起点 / 管理员密码）
+    try:
+        over = load_settings()
+    except SettingsCorrupted as e:
+        over = {}
+        conf["settings_error"] = str(e)
+    for name, ov in (over.get("accounts") or {}).items():
+        for cfg in conf["accounts"]:
+            if cfg.get("name") == name:
+                cfg.update(ov)
+    conf["sync"] = over.get("sync", {})
+    conf["admin"] = over.get("admin", {})
+    if over.get("periods"):
+        conf["periods"] = over["periods"]  # 学期起止：管理员面板维护，覆盖 config.toml
+    # v0.5.2：[auth] 三段合并 默认值 ← config.toml ← settings.json。
+    # 此前 settings.json 一旦有 auth 段（如管理面板保存受保护页面）就会整体替换，
+    # 把 config.toml 里的 totp_secret 丢掉、门禁被静默关闭。
+    conf["auth"] = {**_DEFAULTS["auth"], **(conf.get("auth") or {}), **(over.get("auth") or {})}
+    if not conf["accounts"]:
+        conf["accounts"].append({"name": "模拟公众号", "appid": "", "secret": "", "mock": True})
+    return conf
+
+
+def sync_start(conf: Dict[str, Any]) -> dt.date:
+    """同步起点：管理员配置优先；否则取官方逐篇数据起点 DATA_ORIGIN。"""
+    raw = str((conf.get("sync") or {}).get("start_date", "") or "")
+    try:
+        return dt.date.fromisoformat(raw)
+    except Exception:
+        return dt.date.fromisoformat(DATA_ORIGIN)
+
+
+def db_url(conf: Dict[str, Any]) -> str:
+    """数据库 URL。
+
+    v0.5.1：相对路径的 SQLite URL（sqlite:///data/mpan.db）按配置根 _root() 解析成绝对路径，
+    不再依赖进程 CWD——否则 MPAN_ROOT 指向别处时仍会打开项目目录下的库
+    （engine / Alembic / migrate.py / backup_db.py 全部经此函数，口径一致）。
+    """
+    raw = os.environ.get("MPAN_DB_URL") or conf["app"].get("db_url", _DEFAULTS["app"]["db_url"])
+    if raw.startswith("sqlite:///") and not raw.startswith("sqlite:////"):
+        p = (_root() / raw[len("sqlite:///"):]).resolve()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        return "sqlite:///" + str(p)  # str(p) 以 / 开头 → sqlite:////abs/path
+    return raw
+
+
+def llm_conf(conf: Dict[str, Any]) -> Dict[str, Any]:
+    return conf.get("llm", _DEFAULTS["llm"])
+
+
+def fetch_delay(conf: Dict[str, Any]) -> int:
+    return int(conf.get("fetch", {}).get("body_delay_seconds", 3))
+
+
+def periods(conf: Dict[str, Any]) -> List[tuple]:
+    """返回 [(名称, 起始date, 结束date)]，按起始日期排序。"""
+    out = []
+    for name, span in (conf.get("periods") or {}).items():
+        try:
+            out.append((name, dt.date.fromisoformat(span[0]), dt.date.fromisoformat(span[1])))
+        except Exception:
+            continue
+    out.sort(key=lambda x: x[1])
+    return out

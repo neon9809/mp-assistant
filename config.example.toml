@@ -1,0 +1,41 @@
+# 复制为 config.toml 后填写。config.toml 不要提交到 git（含密钥）。
+
+[app]
+# 单库多账号：所有公众号数据按 account 隔离存在同一个库里
+db_url = "sqlite:///data/mpan.db"
+
+# 可配置多个公众号（当前先接一个）
+[[accounts]]
+name = "示例账号"
+appid = ""          # 管理员在 公众平台-设置与开发-开发者中心 获取
+secret = ""         # AppSecret 重置后只显示一次，注意保存
+mock = true         # 拿到凭据前保持 true（模拟数据跑通全流程）
+
+# 可选：大模型辅助分析（OpenAI 兼容接口，智谱/DeepSeek 等均可，自己配 Key）
+[llm]
+enabled = false
+base_url = "https://open.bigmodel.cn/api/paas/v4"
+api_key = ""
+model = "glm-4-flash"
+
+[fetch]
+body_delay_seconds = 3   # 正文抓取间隔（对 mp 服务器友好）
+
+# 学期口径（可自行调整）
+[periods]
+"2026春季学期" = ["2026-02-23", "2026-07-17"]
+"2026-2027秋季学期" = ["2026-09-07", "2027-01-15"]
+
+[auth]
+# 看板登录鉴权：推荐 TOTP 动态码（authenticator 扫 data/preview/totp-qr.png 配对）
+totp_secret = ""            # 留空且 password 也为空 = 不启用鉴权（仅本机调试）
+password = ""               # 静态密码回退；默认禁用（P1-11：不要用固定弱口令）
+# 免验证期（v0.5.3，无需配置）：首次验证 30 分钟；当天第 3 次验证 → 3 天；5 天内第 5 次 → 30 天；
+# 一天不活跃重新计算。令牌存在浏览器 localStorage，服务端签名校验。管理员密码记住 1 天。
+debug_noauth = false        # MPAN_NOAUTH=1 后门开关：必须显式 true 才生效，生产保持 false
+# v0.5.2：哪些页面需要验证才可见（总览/榜单/关键词/选题助手/系统状态/管理）。
+# 不写或写全 = 整站登录门（与 v0.5 一致）；只写部分 = 其他页面无需登录即可看，受保护页面显示验证卡。
+# 也可以在管理面板「安全」页勾选，保存后写入 settings.json 并立即生效。
+totp_pages = ["总览", "榜单", "关键词", "选题助手", "系统状态", "管理"]
+
+# 管理员密码与上面完全独立：运行 python -m mpan.ingest admin-passwd 设置（Argon2 存储）

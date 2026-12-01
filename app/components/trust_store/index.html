@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<!--
+  trust_store：1px 隐藏组件，负责浏览器端信任令牌的读写（mp-assistant v0.5.3）。
+  - 加载后把 localStorage 里的 {trust, admin} 以 JSON 字符串上报一次（setComponentValue）；
+  - render 消息里 args.trust / args.admin 为字符串则写入（"" = 清除），null/undefined = 不动；
+  - iframe 与看板同源（sandbox allow-same-origin），localStorage 与主页面共享。
+  令牌的签名与时效全部在服务端校验；这里不接触密钥。
+-->
+<style>html, body { margin: 0; padding: 0; background: transparent; overflow: hidden; }</style>
+</head>
+<body>
+<script>
+(function () {
+  var KEYS = { trust: "mpan_trust_v1", admin: "mpan_admin_v1" };
+  function send(type, data) {
+    window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, data || {}), "*");
+  }
+  function read() {
+    var o = {};
+    for (var k in KEYS) { try { o[k] = window.localStorage.getItem(KEYS[k]) || ""; } catch (_) { o[k] = ""; } }
+    return JSON.stringify(o);
+  }
+  var reported = null;
+  function report(force) {
+    var v = read();
+    if (force || v !== reported) { reported = v; send("streamlit:setComponentValue", { value: v, dataType: "json" }); }
+  }
+  window.addEventListener("message", function (e) {
+    var d = e.data;
+    if (!d || d.type !== "streamlit:render") return;
+    var a = d.args || {};
+    for (var k in KEYS) {
+      var v = a[k];
+      if (typeof v !== "string") continue;   // null = 不改动
+      try { if (v === "") window.localStorage.removeItem(KEYS[k]); else window.localStorage.setItem(KEYS[k], v); } catch (_) {}
+    }
+    report(false);
+  });
+  send("streamlit:componentReady", { apiVersion: 1 });
+  send("streamlit:setFrameHeight", { height: 1 });
+  try { window.parent.parent.postMessage({ type: "streamlit:setFrameHeight", height: 1 }, "*"); } catch (_) {}
+  setTimeout(function () { report(true); }, 50);
+})();
+</script>
+</body>
+</html>

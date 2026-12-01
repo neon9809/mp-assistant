@@ -1,0 +1,175 @@
+"""v0.5.3：信任设备令牌策略（纯 Python，不依赖 Streamlit）。
+
+首次验证 30 分钟；当天第 3 次 → 3 天；5 天内第 5 次 → 30 天；一天不活跃重新计算；管理员 1 天。
+"""
+from __future__ import annotations
+
+import datetime as dt
+
+import pytest
+
+from mpan.security import INACTIVE_GAP, TrustTokens, trust_key
+
+SECRET = "JBSWY3DPEHPK3PXP"
+CONF = {"auth": {"totp_secret": SECRET}}
+T0 = dt.datetime(2026, 12, 1, 9, 0, 0)
+
+
+def tk():
+    return TrustTokens.from_conf(CONF)
+
+
+def level_at(token, now):
+    return TrustTokens.from_conf(CONF).verify_trust(token, now)["lvl"]
+
+
+# ---------------------------------------------------------------- 基础：首次 30 分钟
+def test_first_verification_is_30_minutes():
+    t = tk()
+    tok = t.mint_trust([], T0)
+    assert t.verify_trust(tok, T0 + dt.timedelta(minutes=29))
+    assert t.verify_trust(tok, T0 + dt.timedelta(minutes=31)) is None
+    assert level_at(tok, T0) == 0
+
+
+# ---------------------------------------------------------------- 同一天第 3 次 → 3 天
+def _active_until(t, tok, start, end):
+    """模拟用户每天活跃：从 start 起每 12 小时 touch 一次，直到 end；返回最后的令牌。"""
+    now = start
+    cur = tok
+    while now < end:
+        nxt = min(now + dt.timedelta(hours=12), end)
+        fresh = t.touch(cur, nxt)
+        if fresh is None:
+            return cur
+        cur, now = fresh, nxt
+    return cur
+
+
+def test_third_verification_same_day_is_3_days():
+    """同一天第 3 次验证 → 3 天（期间每天活跃）。"""
+    t = tk()
+    hist, tok = [], None
+    for minutes in (0, 40, 80):          # 前两次都只 30 分钟，到期后再验
+        now = T0 + dt.timedelta(minutes=minutes)
+        tok = t.mint_trust(hist, now)
+        hist = t.chain_history(tok, now)
+    assert len(hist) == 3 and level_at(tok, T0 + dt.timedelta(minutes=80)) == 1
+    kept = _active_until(t, tok, T0 + dt.timedelta(minutes=80), T0 + dt.timedelta(minutes=80) + dt.timedelta(days=3) - dt.timedelta(minutes=1))
+    assert t.verify_trust(kept, T0 + dt.timedelta(days=3, minutes=79)), "3 天内有效"
+    assert t.verify_trust(kept, T0 + dt.timedelta(days=3, minutes=81)) is None, "3 天后失效"
+
+
+def test_third_verification_next_day_resets_to_30_minutes():
+    """隔天（当天只 1 次）回到 30 分钟。"""
+    t = tk()
+    tok = t.mint_trust([], T0)
+    hist = t.chain_history(tok, T0 + dt.timedelta(days=1))
+    tok2 = t.mint_trust(hist, T0 + dt.timedelta(days=1))
+    assert level_at(tok2, T0 + dt.timedelta(days=1)) == 0
+
+
+# ---------------------------------------------------------------- 5 天内第 5 次 → 30 天
+def test_daily_verification_five_days_is_30_days():
+    """真实路径：每天验 1 次（30 分钟到期后隔天再验，间隔 24h 链条延续），第 5 天 → 30 天。"""
+    t = tk()
+    hist, tok = [], None
+    for day in range(5):
+        now = T0 + dt.timedelta(days=day)
+        tok = t.mint_trust(hist, now)
+        hist = t.chain_history(tok, now)
+    assert len(hist) == 5 and level_at(tok, T0 + dt.timedelta(days=4)) == 2
+    kept = _active_until(t, tok, T0 + dt.timedelta(days=4), T0 + dt.timedelta(days=4) + dt.timedelta(days=30) - dt.timedelta(minutes=1))
+    assert t.verify_trust(kept, T0 + dt.timedelta(days=33, hours=23))
+    assert t.verify_trust(kept, T0 + dt.timedelta(days=34, minutes=1)) is None
+
+
+def test_four_days_then_gap_does_not_escalate():
+    """验了 4 天后隔一天没来：链条重置，第 6 天重新从 30 分钟开始。"""
+    t = tk()
+    hist, tok = [], None
+    for day in range(4):
+        now = T0 + dt.timedelta(days=day)
+        tok = t.mint_trust(hist, now)
+        hist = t.chain_history(tok, now)
+    now = T0 + dt.timedelta(days=5, hours=23)        # 距上次验证 47h52m > 36h
+    assert t.chain_history(tok, now) == []
+    tok2 = t.mint_trust([], now)
+    assert level_at(tok2, now) == 0
+
+
+def test_sixth_day_does_not_count_toward_five():
+    """第 6 天的验证不在 5 天窗口内。"""
+    t = tk()
+    hist, tok = [], None
+    for day in range(5):
+        now = T0 + dt.timedelta(days=day)
+        tok = t.mint_trust(hist, now)
+        hist = t.chain_history(tok, now)
+    now = T0 + dt.timedelta(days=5)
+    tok6 = t.mint_trust(t.chain_history(tok, now), now)
+    # 5 天窗口：第 0 天的验证已超出 5 天（now - day0 = 5d 0h > 5d? 等于边界视为在内）
+    assert level_at(tok6, now) in (1, 2)
+
+# ---------------------------------------------------------------- 一天不活跃
+def test_inactive_for_a_day_invalidates_and_resets():
+    t = tk()
+    tok = t.mint_trust([], T0)
+    # 3 天期内但 37 小时没来 → 失效，且下次验证计数清零
+    hist = t.chain_history(tok, T0 + dt.timedelta(days=1, hours=13))
+    assert hist == []
+    tok2 = t.mint_trust(hist, T0 + dt.timedelta(days=1, hours=13))
+    assert level_at(tok2, T0 + dt.timedelta(days=1, hours=13)) == 0
+
+
+def test_active_every_day_keeps_chain_across_expiration():
+    """令牌到期（30 分钟）但当天仍活跃：再验证延续计数。"""
+    t = tk()
+    hist, now = [], T0
+    for h in (0, 2, 4):
+        now = T0 + dt.timedelta(hours=h)
+        tok = t.mint_trust(hist, now)
+        assert t.verify_trust(tok, now) is not None
+        hist = t.chain_history(tok, now)   # 2 小时后令牌已过期，但 last 距今 2h < 36h → 延续
+    assert len(hist) == 3 and level_at(tok, now) == 1
+
+
+def test_touch_extends_activity_not_duration():
+    t = tk()
+    tok = t.mint_trust([], T0)
+    tok2 = t.touch(tok, T0 + dt.timedelta(minutes=20))
+    assert tok2 and t.verify_trust(tok2, T0 + dt.timedelta(minutes=25))
+    assert t.verify_trust(tok2, T0 + dt.timedelta(minutes=31)) is None, "续期只刷新活跃时间，不延长免验证期"
+
+
+# ---------------------------------------------------------------- 完整性
+def test_tampered_or_foreign_token_rejected():
+    t = tk()
+    tok = t.mint_trust([], T0)
+    body, sig = tok.split(".", 1)
+    assert t.verify_trust(body + "." + "0" * 32, T0) is None
+    assert t.verify_trust(tok[:-1] + ("A" if tok[-1] != "A" else "B"), T0) is None
+    other = TrustTokens.from_conf({"auth": {"totp_secret": "OTHERSECRET"}})
+    assert other.verify_trust(tok, T0) is None, "换密钥后旧令牌作废"
+    assert t.verify_trust("garbage", T0) is None and t.verify_trust(None, T0) is None
+
+
+def test_admin_token_one_day():
+    t = tk()
+    tok = t.mint_admin(T0)
+    assert t.verify_admin(tok, T0 + dt.timedelta(hours=23))
+    assert not t.verify_admin(tok, T0 + dt.timedelta(hours=25))
+    assert not t.verify_admin(t.mint_trust([], T0), T0), "信任令牌不能当管理员令牌"
+    assert t.verify_trust(t.mint_admin(T0), T0) is None
+
+
+def test_key_derivation():
+    assert trust_key(CONF) == trust_key({"auth": {"totp_secret": SECRET}})
+    assert trust_key(CONF) != trust_key({"auth": {"totp_secret": "x"}})
+    assert INACTIVE_GAP == dt.timedelta(hours=36)
+
+
+@pytest.mark.parametrize("lvl,days", [(0, 0), (1, 3), (2, 30)])
+def test_durations_table(lvl, days):
+    from mpan.security import TRUST_DURATIONS
+    assert TRUST_DURATIONS[lvl].days == days

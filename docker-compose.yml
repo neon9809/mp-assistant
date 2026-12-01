@@ -1,0 +1,57 @@
+services:
+  # 一次性迁移：app/worker 等它成功后再启动，避免两容器并发 create_all / ALTER TABLE（审计 P1-6）。
+  # 旧库（v0.5 自动建表、未 stamp）也能处理：scripts/migrate.py 会先 stamp 初始版本再 upgrade。
+  #
+  # 镜像说明：发布后 GHCR 有多架构镜像（amd64/arm64）。把下面的 image 换成你的镜像地址
+  # （如 ghcr.io/your-name/mp-assistant:latest）即可免本地构建；保留 build: . 时 compose
+  # 优先本地构建（适合开发/自托管源码场景）。
+  migrate:
+    image: ghcr.io/neon9809/mp-assistant:latest
+    build: .
+    command: ["python", "scripts/migrate.py"]
+    volumes:
+      - ./data:/app/data
+      - ./config.toml:/app/config.toml:ro
+    environment:
+      - TZ=Asia/Shanghai
+    restart: "no"
+
+  app:
+    image: ghcr.io/neon9809/mp-assistant:latest
+    build: .
+    ports:
+      - "8501:8501"
+    volumes:
+      - ./data:/app/data
+      - ./config.toml:/app/config.toml:ro
+    environment:
+      - TZ=Asia/Shanghai
+      - MPAN_SKIP_MIGRATE=1
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://localhost:8501/_stcore/health',timeout=3).status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  worker:
+    image: ghcr.io/neon9809/mp-assistant:latest
+    build: .
+    command: ["python", "-m", "mpan.worker"]
+    volumes:
+      - ./data:/app/data
+      - ./config.toml:/app/config.toml:ro
+    environment:
+      - TZ=Asia/Shanghai
+      - MPAN_SKIP_MIGRATE=1
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+# 备份：宿主机 cron 每天跑  docker compose exec -T app python scripts/backup_db.py 14
+#（脚本内含恢复校验；不再依赖 sqlite3 CLI）

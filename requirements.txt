@@ -1,0 +1,16 @@
+# 运行依赖（与 pyproject.toml 保持一致；开发额外需要 pytest、ruff）
+sqlalchemy>=2.0
+requests>=2.31
+beautifulsoup4>=4.12
+lxml>=5.0
+jieba>=0.42
+pandas>=2.0
+streamlit>=1.49
+plotly>=5.22
+python-docx>=1.1
+tomli>=2.0; python_version < "3.11"
+pyotp>=2.9
+pydantic>=2.7
+argon2-cffi>=23.1
+apscheduler>=3.10,<4
+alembic>=1.13          # 数据库迁移（v0.5.1 补声明：此前只在 venv 里，镜像会缺）

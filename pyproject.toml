@@ -1,0 +1,53 @@
+[project]
+name = "mp-assistant"
+version = "0.1.0"
+description = "微信公众号运营数据整合分析：官方接口同步、口径可信的分析看板、关键词、选题助手与 Word 月报"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { file = "LICENSE" }
+authors = [{ name = "mp-assistant contributors" }]
+
+dependencies = [
+    "sqlalchemy>=2.0",
+    "requests>=2.31",
+    "beautifulsoup4>=4.12",
+    "lxml>=5.0",
+    "jieba>=0.42",
+    "pandas>=2.0",
+    "streamlit>=1.49",
+    "plotly>=5.22",
+    "python-docx>=1.1",
+    "tomli>=2.0; python_version < '3.11'",
+    "pyotp>=2.9",              # P1-10：TOTP 登录（此前未声明）
+    "pydantic>=2.7",           # P0-7：系统边界响应契约
+    "argon2-cffi>=23.1",       # P1-11：口令哈希
+    "apscheduler>=3.10,<4",    # P1-9：每日 worker
+    "alembic>=1.13",           # P2-2：数据库迁移（v0.5.1 补声明）
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 110
+target-version = "py39"
+exclude = [".venv", "data", "alembic/versions"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = ["E501", "UP007", "UP035", "UP006", "UP045", "B008"]  # py3.9 兼容：typing 用旧写法
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["mpan"]
+include-package-data = true
+
+[tool.setuptools.package-data]
+mpan = ["stopwords.txt"]

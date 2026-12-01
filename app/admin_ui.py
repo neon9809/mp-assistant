@@ -1,0 +1,779 @@
+"""登录门与管理员面板（从 app.py 拆出；P1-11/P1-12 安全加固）。
+
+- 口令：Argon2id（无 argon2-cffi 时 PBKDF2）；v0.4 的单次 SHA-256 遗留格式
+  验证通过后自动升级重哈希；管理员凭据独立，不再回退访问密码；
+- 登录限流：15 分钟窗口内错 5 次锁定；成功/失败都写审计日志；
+- MPAN_NOAUTH=1 仅在 auth.debug_noauth=true 时生效（生产禁用）；
+- settings.json / 排除词全部原子写入 + 0600；管理员操作留痕 audit.log。
+
+v0.5.1：「立即补跑」改为向 worker 投递任务；新增死信重置；静态密码常量时间比较。
+v0.5.2：按页门禁（auth.totp_pages）；TOTP 输满自动提交。
+v0.5.3：信任设备令牌（mpan.security.TrustTokens）——验证后 30 分钟免验证，当天第 3 次 → 3 天，
+        5 天内第 5 次 → 30 天，一天不活跃重新计算；管理员密码记住 1 天。
+        令牌经 1px 隐藏组件 components/trust_store 存在浏览器 localStorage，服务端签名校验。
+"""
+from __future__ import annotations
+
+import datetime as dt
+import hmac
+import json
+import time
+from pathlib import Path
+
+import pandas as pd
+import streamlit as st
+
+from mpan import jobs
+from mpan import llm as mpan_llm
+from mpan.config import _root, audit_log, load_config, load_settings, save_settings, sync_start
+from mpan.constants import PAGES
+from mpan.db import Article, SyncRun, session
+from mpan.ingest import SyncLocked, reset_dead_letters, sync_account, sync_lock, yesterday
+from mpan.report import export_monthly
+from mpan.security import (
+    TRUST_TOUCH_EVERY,
+    LoginRateLimiter,
+    TrustTokens,
+    hash_password,
+    needs_upgrade,
+    verify_password,
+)
+
+RATE = LoginRateLimiter(max_fail=5, window_s=900)
+
+
+# ---------------------------------------------------------------- 门禁判定
+def gate_configured(conf: dict) -> bool:
+    """是否配置了任何验证方式（TOTP / 访问密码）。"""
+    auth = conf.get("auth", {}) or {}
+    return bool(str(auth.get("totp_secret", "") or "").replace(" ", "") or auth.get("password"))
+
+
+def protected_pages(conf: dict) -> set:
+    """需要验证才可见的页面集合。未配置 = 全部（与 v0.5 整站门禁一致）；忽略未知页面名。"""
+    raw = (conf.get("auth") or {}).get("totp_pages")
+    if raw is None:
+        return set(PAGES)
+    return set(PAGES) & {str(x).strip() for x in raw}
+
+
+def save_protected_pages(conf: dict, pages) -> list:
+    """管理面板保存受保护页面 → settings.json auth.totp_pages（按 PAGES 顺序）。"""
+    chosen = [p for p in PAGES if p in set(pages)]
+    s = load_settings()
+    s.setdefault("auth", {})["totp_pages"] = chosen
+    save_settings(s)
+    audit_log("save-totp-pages", ",".join(chosen) or "(无)")
+    st.cache_data.clear()
+    return chosen
+
+
+def noauth_allowed(conf: dict) -> bool:
+    """MPAN_NOAUTH 调试后门：必须显式 debug_noauth=true 才生效（生产禁用）。"""
+    import os
+    if os.environ.get("MPAN_NOAUTH") != "1":
+        return False
+    return bool((conf.get("auth", {}) or {}).get("debug_noauth"))
+
+
+def _has_totp(conf: dict) -> bool:
+    return bool(str((conf.get("auth") or {}).get("totp_secret", "") or "").replace(" ", ""))
+
+
+def verify_totp(secret: str, code: str) -> bool:
+    """TOTP 校验（允许 ±1 个 30 秒窗口）。异常一律视为失败。"""
+    try:
+        import pyotp
+        return bool(code) and bool(pyotp.TOTP(secret).verify(str(code).strip(), valid_window=1))
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------- 信任令牌（v0.5.3）
+def trust_tokens(conf: dict):
+    return TrustTokens.from_conf(conf) if gate_configured(conf) else None
+
+
+def is_authed(conf: dict) -> bool:
+    """已验证 = 会话里有签名有效、未过期、一天内活跃的信任令牌。"""
+    if not gate_configured(conf):
+        return True
+    tok = st.session_state.get("__trust__")
+    p = trust_tokens(conf).verify_trust(tok, dt.datetime.now()) if tok else None
+    if p:
+        return True
+    if tok:
+        st.session_state["__trust_prev__"] = tok   # 留给下次验证延续计数
+        st.session_state.pop("__trust__", None)
+    return False
+
+
+def is_admin_authed(conf: dict) -> bool:
+    """管理员解锁态：有门禁 → 1 天有效的管理员令牌；无门禁 → 会话标记。"""
+    tk = trust_tokens(conf)
+    if tk is None:
+        return bool(st.session_state.get("__admin__"))
+    tok = st.session_state.get("__admin_tok__")
+    if tok and tk.verify_admin(tok, dt.datetime.now()):
+        return True
+    st.session_state.pop("__admin_tok__", None)
+    return False
+
+
+def _trust_component(key: str, trust=None, admin=None):
+    """1px 隐藏组件：把待存令牌交给浏览器，并取回 localStorage 里的令牌（JSON 字符串）。"""
+    try:
+        import streamlit.components.v1 as components
+        path = Path(__file__).resolve().parent / "components" / "trust_store"
+        if not (path / "index.html").exists():
+            raise FileNotFoundError(str(path))
+        comp = components.declare_component("trust_store", path=str(path))
+        return comp(key=key, trust=trust, admin=admin, default=None)
+    except Exception:
+        return None
+
+
+def sync_trust(conf: dict) -> None:
+    """每次运行：读回浏览器令牌并校验入会话；有待写入的令牌交给组件保存；活跃续期（≤ 每 10 分钟）。"""
+    tk = trust_tokens(conf)
+    if tk is None:
+        st.session_state.setdefault("__trust_raw__", "{}")
+        return
+    now = dt.datetime.now()
+    tok = st.session_state.get("__trust__")
+    if tok:
+        p = tk.verify_trust(tok, now)
+        if p and now - dt.datetime.fromisoformat(p["last"]) >= TRUST_TOUCH_EVERY:
+            fresh = tk.touch(tok, now)
+            if fresh:
+                st.session_state["__trust__"] = fresh
+                st.session_state["__trust_out__"] = fresh
+    out_t = st.session_state.get("__trust_out__")
+    out_a = st.session_state.get("__admin_out__")
+    raw = _trust_component("__trust_store__", trust=out_t, admin=out_a)
+    if out_t is not None or out_a is not None:
+        st.session_state.pop("__trust_out__", None)
+        st.session_state.pop("__admin_out__", None)
+    if raw and raw != st.session_state.get("__trust_raw__"):
+        st.session_state["__trust_raw__"] = raw
+        try:
+            data = json.loads(raw) if isinstance(raw, str) else dict(raw)
+        except Exception:
+            data = {}
+        changed = False
+        t = str(data.get("trust") or "")
+        if t and tk.verify_trust(t, now) and st.session_state.get("__trust__") != t:
+            st.session_state["__trust__"] = t
+            changed = True
+        elif t:
+            st.session_state["__trust_prev__"] = t    # 过期但可能仍活跃：留给下次验证延续计数
+        a = str(data.get("admin") or "")
+        if a and tk.verify_admin(a, now) and not st.session_state.get("__admin_tok__"):
+            st.session_state["__admin_tok__"] = a
+            changed = True
+        if changed:
+            st.rerun()
+
+
+def trust_waited() -> bool:
+    """浏览器组件是否已回报过（首次加载前先不画登录门，避免闪一下）。"""
+    return "__trust_raw__" in st.session_state
+
+
+def _mark_authed(conf: dict) -> None:
+    now = dt.datetime.now()
+    tk = trust_tokens(conf)
+    if tk is not None:
+        prev = st.session_state.get("__trust__") or st.session_state.get("__trust_prev__")
+        token = tk.mint_trust(tk.chain_history(prev, now), now)
+        st.session_state["__trust__"] = token
+        st.session_state["__trust_out__"] = token
+        st.session_state.pop("__trust_prev__", None)
+        audit_log("login", f"ok level={tk.verify_trust(token, now)['lvl']}")
+    else:
+        audit_log("login", "ok")
+    RATE.reset("login")
+
+
+def logout(conf: dict, acc_name: str = "") -> None:
+    st.session_state.pop("__trust__", None)
+    st.session_state.pop("__trust_prev__", None)
+    st.session_state.pop("__admin_tok__", None)
+    st.session_state.pop("__admin__", None)
+    if gate_configured(conf):
+        st.session_state["__trust_out__"] = ""
+        st.session_state["__admin_out__"] = ""
+    audit_log("logout", acc_name)
+    st.rerun()
+
+
+# ---------------------------------------------------------------- 验证表单
+def _totp_component(key: str, label: str):
+    """输满 6 位自动提交的验证码输入框；组件不可用时退回普通输入框。"""
+    try:
+        import streamlit.components.v1 as components
+        path = Path(__file__).resolve().parent / "components" / "totp_input"
+        if not (path / "index.html").exists():
+            raise FileNotFoundError(str(path))
+        comp = components.declare_component("totp_input", path=str(path))
+        return comp(key=key, label=label, default=None)
+    except Exception:
+        st.text_input(label, max_chars=6, key=key + "_fallback")
+        return None
+
+
+def _verify_password_input(conf: dict, pw: str) -> bool:
+    password_hash = str((conf.get("admin") or {}).get("password_hash", "") or "")
+    plain_password = str((conf.get("auth") or {}).get("password", "") or "")
+    if password_hash:
+        return verify_password(pw, password_hash)
+    return bool(plain_password) and hmac.compare_digest(pw, plain_password)
+
+
+def _fail(ctx: str, msg: str) -> None:
+    RATE.record_fail("login")
+    audit_log("login", "failed")
+    time.sleep(1.2)
+    if ctx:
+        st.session_state[f"__totp_error_{ctx}"] = msg
+        st.session_state[f"__totp_try_{ctx}"] = st.session_state.get(f"__totp_try_{ctx}", 0) + 1
+        st.rerun()
+    st.error(msg)
+
+
+def _rate_locked() -> bool:
+    wait = RATE.check("login")
+    if wait:
+        st.error(f"尝试过多，{wait // 60 + 1} 分钟后再试")
+    return bool(wait)
+
+
+def totp_form(conf: dict, ctx: str = "login") -> None:
+    secret = str((conf.get("auth") or {}).get("totp_secret", "") or "").replace(" ", "")
+    err = st.session_state.pop(f"__totp_error_{ctx}", None)
+    if err:
+        st.error(err)
+    if _rate_locked():
+        return
+    code = _totp_component(f"__totp_{ctx}_{st.session_state.get(f'__totp_try_{ctx}', 0)}", "动态验证码")
+    if not code:
+        return
+    if verify_totp(secret, code):
+        _mark_authed(conf)
+        st.rerun()
+    _fail(ctx, "验证码错误")
+
+
+def password_form(conf: dict, ctx: str = "login") -> None:
+    if _rate_locked():
+        return
+    pw = st.text_input("访问密码", type="password", key=f"__login_pw_{ctx}")
+    if st.button("进入", type="primary", key=f"__login_btn_{ctx}"):
+        if _verify_password_input(conf, pw or ""):
+            _mark_authed(conf)
+            st.rerun()
+        _fail("", "密码错误")
+
+
+def login_gate(conf: dict, app_name: str):
+    """整站登录门（所有页面都受保护时）；返回 True 表示已通过（含 debug 后门）。"""
+    if noauth_allowed(conf):
+        st.warning("MPAN_NOAUTH 调试模式：鉴权已跳过（仅限本机调试）")
+        return True
+    _l, mid, _r = st.columns([1.2, 2.2, 1.2])
+    with mid:
+        st.markdown(f'<div style="text-align:center;margin:6vh 0 10px;">'
+                    f'<div style="display:inline-flex;width:64px;height:64px;border-radius:16px;'
+                    f'background:linear-gradient(135deg,#1D5FAD,#3CA353);color:#fff;font-weight:800;'
+                    f'font-size:26px;align-items:center;justify-content:center;margin-bottom:10px;">析</div>'
+                    f'<div style="font-size:24px;font-weight:800;color:#12294E;">{app_name}</div></div>',
+                    unsafe_allow_html=True)
+        with st.container(border=True):
+            if _has_totp(conf):
+                totp_form(conf, ctx="login")
+            else:
+                password_form(conf, ctx="login")
+    return False
+
+
+def locked_page(conf: dict, label: str) -> None:
+    """页内锁卡：该页面受保护且尚未验证。"""
+    st.markdown(f'<div style="text-align:center;margin:7vh 0 8px;">'
+                f'<div style="display:inline-flex;width:56px;height:56px;border-radius:16px;'
+                f'background:#EEF3F8;color:#1D5FAD;font-size:24px;align-items:center;justify-content:center;'
+                f'margin-bottom:10px;">&#128274;</div>'
+                f'<div style="font-size:20px;font-weight:800;color:#12294E;">「{label}」需要验证</div></div>',
+                unsafe_allow_html=True)
+    _l, mid, _r = st.columns([1.4, 1.6, 1.4])
+    with mid:
+        if _has_totp(conf):
+            totp_form(conf, ctx=f"page_{label}")
+        elif gate_configured(conf):
+            password_form(conf, ctx=f"page_{label}")
+        else:
+            st.info("未配置验证方式")
+
+
+# ---------------------------------------------------------------- 管理员
+def admin_verify(pw: str) -> bool:
+    """管理员密码：只认 settings.json 的独立哈希；遗留 SHA-256 命中后自动升级。"""
+    conf = load_config()
+    stored = str((conf.get("admin") or {}).get("password_hash", "") or "")
+    if not stored:
+        return False
+    if verify_password(pw, stored):
+        if needs_upgrade(stored):
+            s = load_settings()
+            s.setdefault("admin", {})["password_hash"] = hash_password(pw)
+            save_settings(s)
+            audit_log("admin-passwd", "遗留哈希已升级为 Argon2/PBKDF2")
+        return True
+    return False
+
+
+def _merge_account_settings(name: str, **vals) -> None:
+    s = load_settings()
+    s.setdefault("accounts", {}).setdefault(name, {}).update(vals)
+    save_settings(s)
+
+
+def _accounts_lookup() -> list:
+    try:
+        from data_access import accounts
+        return accounts()
+    except Exception:
+        from mpan.db import Account
+        sx = session()
+        try:
+            return [(a.id, a.name, a.mock) for a in sx.query(Account).all()]
+        finally:
+            sx.close()
+
+
+def _admin_unlock(conf: dict, acc_name: str) -> None:
+    st.text_input("管理员密码", type="password", key="__admin_pw__")
+    if st.button("解锁", type="primary", key="__admin_go__"):
+        wait = RATE.check("admin")
+        if wait:
+            st.error(f"尝试过多，{wait // 60 + 1} 分钟后再试")
+        elif admin_verify(st.session_state.get("__admin_pw__", "")):
+            RATE.reset("admin")
+            tk = trust_tokens(conf)
+            if tk is not None:
+                tok = tk.mint_admin(dt.datetime.now())
+                st.session_state["__admin_tok__"] = tok
+                st.session_state["__admin_out__"] = tok
+            else:
+                st.session_state["__admin__"] = True
+            audit_log("admin-unlock", acc_name)
+            st.rerun()
+        else:
+            RATE.record_fail("admin")
+            st.error("密码错误")
+
+
+def render_admin_dialog(acc_name: str, conf: dict):
+    """管理员配置对话框（凭据/排除词/同步/学期/安全）。"""
+    if "管理" in protected_pages(conf) and not is_authed(conf) and not noauth_allowed(conf):
+        if _has_totp(conf):
+            totp_form(conf, ctx="admin")
+        else:
+            password_form(conf, ctx="admin")
+        if st.button("关闭", key="close_admin_locked"):
+            st.session_state["show_admin"] = False
+            st.rerun()
+        return
+
+    if not is_admin_authed(conf):
+        _admin_unlock(conf, acc_name)
+        return
+
+    cfg = next((a for a in conf["accounts"] if a["name"] == acc_name), conf["accounts"][0])
+    t1, t2, t3, t4, t5, t_llm, t_topic, t_rep = st.tabs(
+        ["公众号凭据", "关键词排除", "数据起点与同步", "学期起止", "安全", "LLM 配置",
+         "专题榜单", "报告导出"])
+
+    with t1:
+        appid = st.text_input("AppID", value=str(cfg.get("appid", "")))
+        secret = st.text_input("AppSecret", value="", type="password",
+                               placeholder="已配置，留空保持不变" if cfg.get("secret") else "")
+        mock = st.toggle("使用模拟数据", value=bool(cfg.get("mock", True)))
+        if st.button("保存凭据", type="primary", key="save_creds"):
+            vals = {"appid": appid.strip(), "mock": mock}
+            if secret.strip():
+                vals["secret"] = secret.strip()
+            _merge_account_settings(acc_name, **vals)
+            audit_log("save-credentials", acc_name)
+            st.cache_data.clear()
+            st.success("已保存")
+
+    with t2:
+        stop = Path(__file__).resolve().parent.parent / "data" / "keyword_stoplist.json"
+        try:
+            words = json.loads(stop.read_text(encoding="utf-8")) if stop.exists() else []
+        except Exception:
+            words = []
+        txt = st.text_area("排除词（每行一个）", value="\n".join(words), height=220)
+        if st.button("保存排除列表", type="primary", key="save_stop"):
+            from mpan.config import atomic_write_text
+            ws = sorted({w.strip() for w in txt.splitlines() if w.strip()})
+            atomic_write_text(stop, json.dumps(ws, ensure_ascii=False), mode=0o644)
+            st.session_state.pop("kw_excl_ms", None)
+            st.cache_data.clear()
+            audit_log("save-stoplist", f"{len(ws)} 词")
+            st.success(f"已保存 {len(ws)} 个词")
+
+        st.divider()
+        st.subheader("领域词表（分词白名单）")
+        st.caption("本校专属词汇（校名、校区、特色项目等）加入后，关键词提取更准确；"
+                   "与内置通用高校词表合并生效，保存到 data/lexicon.json，每行一个。")
+        from mpan.nlp import custom_lexicon, save_custom_lexicon
+        cur_words = custom_lexicon()
+        lex_txt = st.text_area("自定义领域词（每行一个）", value="\n".join(cur_words),
+                               height=140, key="lex_ta",
+                               placeholder="如：示例账号、某某校区、特色项目名")
+        if st.button("保存领域词表", type="primary", key="save_lex"):
+            ws = save_custom_lexicon([w for w in lex_txt.splitlines()])
+            audit_log("save-lexicon", f"{len(ws)} 词")
+            st.cache_data.clear()
+            st.success(f"已保存 {len(ws)} 个自定义词（与内置通用词表合并生效）")
+
+    with t3:
+        start = st.date_input("数据拉取起点", value=sync_start(conf))
+        if st.button("保存起点", key="save_start"):
+            s = load_settings()
+            s.setdefault("sync", {})["start_date"] = start.isoformat()
+            save_settings(s)
+            audit_log("save-sync-start", start.isoformat())
+            st.success("已保存")
+        st.divider()
+        alive = jobs.is_worker_alive()
+        pending = [j for j in jobs.pending_jobs() if j.get("account") == acc_name]
+        st.caption("worker 在线，由其执行" if alive else "worker 未运行，页面内执行")
+        if st.button("立即补跑", type="primary", key="run_sync", disabled=bool(pending)):
+            if alive:
+                jobs.enqueue_sync(acc_name, by="admin")
+                st.session_state["_last_job_at"] = dt.datetime.now().isoformat(timespec="seconds")
+                st.success("已投递")
+            else:
+                from mpan.db import ensure_account
+                from mpan.wechat_client import make_client
+                try:
+                    with st.spinner("同步中…"):
+                        c = load_config()
+                        ccfg = next(a for a in c["accounts"] if a["name"] == acc_name)
+                        acc = ensure_account(ccfg["name"], ccfg.get("appid", ""), ccfg.get("mock", True))
+                        cl = make_client(ccfg["name"], ccfg.get("appid", ""), ccfg.get("secret", ""),
+                                         ccfg.get("mock", True), end=yesterday())
+                        with sync_lock():
+                            run = sync_account(acc, cl, trigger="admin", with_followers=True)
+                        audit_log("admin-resync", f"{acc_name}: {run.status}")
+                    st.cache_data.clear()
+                    st.success(f"同步完成：{run.status}")
+                except SyncLocked:
+                    st.error("已有同步在运行")
+                except Exception as e:
+                    st.error(f"同步失败：{e}")
+        if pending:
+            st.info("等待 worker 执行…")
+        if "_last_job_at" in st.session_state or alive:
+            _account_id = next((a[0] for a in _accounts_lookup() if a[1] == acc_name), None)
+
+            @st.fragment(run_every=5)
+            def _run_progress():
+                if _account_id is None:
+                    return
+                sx = session()
+                try:
+                    r = (sx.query(SyncRun).filter_by(account_id=_account_id)
+                         .order_by(SyncRun.started_at.desc()).first())
+                finally:
+                    sx.close()
+                if r is None:
+                    return
+                status_cn = {"success": "成功", "failed": "失败", "partial": "部分成功",
+                             "running": "进行中"}.get(r.status, r.status)
+                st.caption(f"最近一次 {r.started_at:%m-%d %H:%M} · {status_cn} · "
+                           f"{r.days} 天 / {r.api_calls or 0} 次调用")
+
+            _run_progress()
+        st.divider()
+        _aid = next((a[0] for a in _accounts_lookup() if a[1] == acc_name), None)
+        sx = session()
+        try:
+            n_dead = (sx.query(Article).filter(Article.account_id == _aid,
+                                               Article.fetch_dead == True).count()  # noqa: E712
+                      if _aid is not None else 0)
+            n_retrying = (sx.query(Article)
+                          .filter(Article.account_id == _aid, Article.fetch_status == "failed",
+                                  Article.fetch_dead == False).count()  # noqa: E712
+                          if _aid is not None else 0)
+        finally:
+            sx.close()
+        if n_dead or n_retrying:
+            st.caption(f"正文抓取：重试中 {n_retrying} 篇，死信 {n_dead} 篇")
+        if n_dead and st.button("重置死信", key="reset_dead"):
+            sx = session()
+            try:
+                n = reset_dead_letters(sx, _aid)
+            finally:
+                sx.close()
+            audit_log("reset-dead-letters", f"{acc_name}: {n}")
+            st.success(f"已重置 {n} 篇")
+            st.rerun()
+
+    with t4:
+        base = [{"学期": nm, "开始": dt.date.fromisoformat(sp[0]), "结束": dt.date.fromisoformat(sp[1])}
+                for nm, sp in (conf.get("periods") or {}).items()]
+        edited = st.data_editor(
+            pd.DataFrame(base, columns=["学期", "开始", "结束"]),
+            num_rows="dynamic", width="stretch", hide_index=True, key="periods_editor",
+            column_config={
+                "学期": st.column_config.TextColumn("学期名称", width="medium"),
+                "开始": st.column_config.DateColumn("开始日期", default=dt.date.today()),
+                "结束": st.column_config.DateColumn("结束日期", default=dt.date.today()),
+            },
+        )
+        if st.button("保存学期起止", type="primary", key="save_periods"):
+            periods_new, bad = {}, []
+            for _, r in edited.iterrows():
+                nm = str(r["学期"]).strip() if pd.notna(r["学期"]) else ""
+                sd, ed = r["开始"], r["结束"]
+                if not nm or pd.isna(sd) or pd.isna(ed):
+                    continue
+                if sd > ed:
+                    bad.append(nm)
+                    continue
+                periods_new[nm] = [sd.isoformat(), ed.isoformat()]
+            if bad:
+                st.error(f"开始晚于结束，未保存：{'、'.join(bad)}")
+            else:
+                s = load_settings()
+                s["periods"] = periods_new
+                save_settings(s)
+                conf["periods"] = periods_new
+                st.cache_data.clear()
+                audit_log("save-periods", f"{len(periods_new)} 学期")
+                st.success(f"已保存 {len(periods_new)} 个学期")
+
+    with t5:
+        np1 = st.text_input("新管理员密码", type="password", key="np1")
+        np2 = st.text_input("确认新密码", type="password", key="np2")
+        if st.button("设置管理员密码", type="primary", key="save_pw"):
+            if len(np1) < 8:
+                st.error("至少 8 位")
+            elif np1 != np2:
+                st.error("两次输入不一致")
+            else:
+                from mpan.ingest import set_admin_password
+                set_admin_password(np1)
+                st.success("已设置")
+
+        st.divider()
+        st.subheader("需要验证的页面")
+        st.caption("首次验证 30 分钟免验证；当天第 3 次验证 3 天；5 天内第 5 次 30 天；一天不活跃重新计算。"
+                   "管理员密码记住 1 天。")
+        cur = [p for p in PAGES if p in protected_pages(conf)]
+        picked = st.multiselect("受保护页面", PAGES, default=cur, key="totp_pages_ms")
+        c1, c2, c3 = st.columns([1, 1, 1])
+        with c1:
+            if st.button("保存", type="primary", key="save_pages"):
+                chosen = save_protected_pages(conf, picked)
+                st.success("已保存：" + ("、".join(chosen) if chosen else "全部公开"))
+        with c2:
+            if st.button("恢复默认", key="reset_pages"):
+                save_protected_pages(conf, list(PAGES))
+                st.rerun()
+        with c3:
+            if gate_configured(conf) and is_authed(conf):
+                if st.button("退出登录", key="logout"):
+                    logout(conf, acc_name)
+        if not gate_configured(conf):
+            st.caption("未配置验证方式，暂不生效")
+
+    # ---------------------------------------------------------------- LLM 配置（v0.5.4）
+    with t_llm:
+        st.caption("OpenAI 兼容接口（智谱 / DeepSeek 等，自配 Key）。LLM 只在两个显式按钮处被调用"
+                   "（榜单总结、选题建议，每日限额）；同步与全部统计指标均为本地计算，不依赖 LLM。")
+        cur_llm = load_config().get("llm", {}) or {}
+        e_on = st.toggle("启用 LLM 辅助", value=bool(cur_llm.get("enabled")), key="llm_on")
+        e_url = st.text_input("调用地址 base_url", value=str(cur_llm.get("base_url", "") or ""),
+                              key="llm_url", placeholder="https://open.bigmodel.cn/api/paas/v4")
+        e_model = st.text_input("模型", value=str(cur_llm.get("model", "") or ""), key="llm_model",
+                                placeholder="glm-4-flash / deepseek-chat …")
+        e_key = st.text_input("API Key", value="", type="password", key="llm_key",
+                              placeholder="已配置，留空保持不变" if cur_llm.get("api_key") else "sk-…")
+        c_test, c_save = st.columns(2)
+        with c_test:
+            if st.button("测试连接", key="llm_test"):
+                key_for_test = e_key.strip() or str(cur_llm.get("api_key", "") or "")
+                with st.spinner("连接中…"):
+                    ok, detail = mpan_llm.test_connection(e_url.strip(), key_for_test, e_model.strip())
+                (st.success if ok else st.error)(detail)
+        with c_save:
+            if st.button("保存 LLM 配置", type="primary", key="llm_save"):
+                vals = {"enabled": e_on, "base_url": e_url.strip(), "model": e_model.strip()}
+                if e_key.strip():
+                    vals["api_key"] = e_key.strip()
+                s = load_settings()
+                s["llm"] = {**(s.get("llm") or {}), **vals}
+                save_settings(s)
+                st.cache_data.clear()
+                audit_log("save-llm", f"enabled={e_on} model={e_model.strip()}")
+                st.success("已保存，立即生效")
+
+        st.divider()
+        st.subheader("LLM 分类复核")
+        st.caption("把规则分类与未分类、且有正文的文章全部交给 LLM 重分；LLM 可新建类别"
+                   "（2-12 字，写入审计日志），来源记录 cat_source（llm/rule）可追溯。20 篇一次请求。")
+        if not (cur_llm.get("enabled") and cur_llm.get("api_key")):
+            st.caption("启用并保存 LLM 配置后可用。")
+        else:
+            from mpan.db import Account
+            from mpan.ingest import llm_reclassify_scope
+            s = session()
+            try:
+                acc_row = s.query(Account).filter_by(name=acc_name).first()
+                n_scope = (s.query(Article)
+                           .filter(Article.account_id == acc_row.id,
+                                   Article.body_text != "", Article.cat_source != "llm")
+                           .count()) if acc_row else 0
+            finally:
+                s.close()
+            if st.button(f"复核 {n_scope} 篇文章分类", type="primary", key="llm_recls",
+                         disabled=n_scope == 0):
+                with st.spinner("LLM 分类复核中（每 20 篇一次请求，请稍候）…"):
+                    from mpan.ingest import ensure_account
+                    acc = ensure_account(acc_name)
+                    s2 = session()
+                    try:
+                        stats = llm_reclassify_scope(s2, acc, load_config().get("llm", {}))
+                    finally:
+                        s2.close()
+                audit_log("llm-reclassify",
+                          f"total={stats['total']} llm={stats.get('classified_llm', 0)} "
+                          f"rule={stats.get('classified', 0)}")
+                st.cache_data.clear()
+                st.success(f"复核完成：共 {stats['total']} 篇 → LLM 分类 "
+                           f"{stats.get('classified_llm', 0)}，降级规则 {stats.get('classified', 0)}。"
+                           "新类别已生效（审计日志可查）。")
+
+    # ---------------------------------------------------------------- 专题榜单（v0.5.6）
+    with t_topic:
+        from mpan.db import (
+            Account,
+            TopicBoardItem,
+            add_topic_items,
+            create_topic_board,
+            delete_topic_board,
+            list_topic_boards,
+            remove_topic_items,
+            search_articles_by_title,
+        )
+        st.caption("创建专题榜单（自选文章集合），在看板「专题榜单」页查看；子榜口径与「榜单」页一致。"
+                   "删除榜单会同时移除成员关系（文章本身不受影响）。")
+        s_tb = session()
+        try:
+            acc_row = s_tb.query(Account).filter_by(name=acc_name).first()
+            acc_id_tb = acc_row.id if acc_row else 0
+        finally:
+            s_tb.close()
+        boards = list_topic_boards(acc_id_tb)
+        new_name = st.text_input("新榜单名称", key="tb_new", placeholder="如：开学季专题")
+        if st.button("创建榜单", type="primary", key="tb_create"):
+            if not new_name.strip():
+                st.error("请输入榜单名称")
+            else:
+                try:
+                    b = create_topic_board(new_name.strip(), acc_id_tb)
+                    audit_log("topic-create", new_name.strip())
+                    st.cache_data.clear()
+                    st.success(f"已创建：{b.name}")
+                except ValueError as e:
+                    st.error(str(e))
+        st.divider()
+        if not boards:
+            st.caption("还没有专题榜单，先在上面创建一个。")
+        else:
+            names = [b[1] for b in boards]
+            pick = st.selectbox("选择要管理的榜单", names, key="tb_pick")
+            board_id = next(b[0] for b in boards if b[1] == pick)
+            st.subheader("添加成员")
+            q = st.text_input("搜索推文标题关键词（留空 = 最新 30 篇）", key="tb_q")
+            if st.button("搜索推文", key="tb_search"):
+                st.session_state["tb_hits"] = search_articles_by_title(acc_id_tb, q.strip())
+            hits = st.session_state.get("tb_hits", [])
+            if hits:
+                label_map = {f"{d}｜{t[:36]}": aid for aid, _mid, t, d in hits}
+                chosen = st.multiselect("勾选要加入的推文", list(label_map.keys()),
+                                        key="tb_ms", placeholder="搜索后在勾选加入")
+                if st.button("加入所选推文", type="primary", key="tb_add"):
+                    n = add_topic_items(board_id, [label_map[o] for o in chosen])
+                    audit_log("topic-add", f"{pick}: +{n} 篇")
+                    st.session_state["tb_hits"] = []
+                    st.cache_data.clear()
+                    st.success(f"已加入 {n} 篇")
+            st.subheader("移除成员")
+            s_tb = session()
+            try:
+                members = (s_tb.query(Article)
+                           .join(TopicBoardItem, TopicBoardItem.article_id == Article.id)
+                           .filter(TopicBoardItem.board_id == board_id)
+                           .order_by(Article.publish_date.desc()).all())
+            finally:
+                s_tb.close()
+            member_labels = {f"{a.publish_date}｜{a.title[:36]}": a.id for a in members}
+            st.caption(f"当前成员 {len(members)} 篇")
+            if members:
+                rm = st.multiselect("勾选要移除的文章", list(member_labels.keys()), key="tb_rm")
+                if st.button("移除所选", key="tb_rm_go"):
+                    n = remove_topic_items(board_id, [member_labels[o] for o in rm])
+                    audit_log("topic-remove", f"{pick}: -{n} 篇")
+                    st.cache_data.clear()
+                    st.success(f"已移除 {n} 篇")
+            st.divider()
+            del_pick = st.selectbox("删除榜单", names, key="tb_del")
+            confirm = st.checkbox("我确认删除该榜单及其全部成员关系", key="tb_del_ck")
+            if st.button("删除榜单", key="tb_del_go", disabled=not confirm):
+                n = delete_topic_board(board_id)
+                audit_log("topic-delete", f"{del_pick}（成员 {n}）")
+                st.cache_data.clear()
+                st.success(f"已删除「{del_pick}」")
+
+    # ---------------------------------------------------------------- 报告导出（v0.5.4）
+    with t_rep:
+        st.caption("导出 Word 月报：与命令行 python -m mpan.report --month 同一数据管线"
+                   "（read_user 口径 + 报告月下月节点）。生成约需几秒。")
+        from data_access import months_with_data
+        months = months_with_data()
+        pick = st.selectbox("报告月份", months or [dt.date.today().strftime("%Y-%m")],
+                            index=max(0, len(months) - 1), key="rep_month")
+        if st.button("生成 Word 月报", type="primary", key="rep_go"):
+            try:
+                y, m = int(pick[:4]), int(pick[5:])
+                path = export_monthly(y, m)
+                audit_log("export-report", pick)
+                st.success(f"已生成：{Path(path).name}")
+                st.download_button(
+                    "下载 Word 月报",
+                    data=Path(path).read_bytes(),
+                    file_name=Path(path).name,
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    key=f"rep_dl_{pick}")
+            except Exception as e:
+                st.error(f"导出失败：{e}")
+        rep_dir = _root() / "data" / "reports"
+        files = sorted(rep_dir.glob("*.docx"), reverse=True) if rep_dir.exists() else []
+        if files:
+            st.divider()
+            st.caption("历史报告（服务器 data/reports/，保留最近 12 份入口）")
+            for f in files[:12]:
+                c1, c2 = st.columns([4, 1])
+                c1.write(f.name)
+                c2.download_button("下载", data=f.read_bytes(), file_name=f.name,
+                                   key=f"rep_dl_file_{f.name}")
+
+    st.divider()
+    if st.button("关闭", key="close_admin"):
+        st.session_state["show_admin"] = False
+        st.rerun()
