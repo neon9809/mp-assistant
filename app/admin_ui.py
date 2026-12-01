@@ -521,8 +521,6 @@ def render_admin_dialog(acc_name: str, conf: dict):
          "专题榜单", "报告导出"])
 
     with t1:
-        st.caption("账号来自 config.toml 的 [[accounts]]，或在下方新增（保存到 settings.json）。"
-                   "数据按账号隔离；顶部账号切换器在多账号时出现。")
         _accounts_manage_panel(conf)
 
         st.divider()
