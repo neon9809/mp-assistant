@@ -419,16 +419,20 @@ def render_admin_dialog(acc_name: str, conf: dict):
          "专题榜单", "报告导出"])
 
     with t1:
+        disp = st.text_input("显示名称（看板各处显示的别名，留空则显示内部名）",
+                             value=str(cfg.get("display_name", "") or ""), key="acc_disp")
         appid = st.text_input("AppID", value=str(cfg.get("appid", "")))
         secret = st.text_input("AppSecret", value="", type="password",
                                placeholder="已配置，留空保持不变" if cfg.get("secret") else "")
-        mock = st.toggle("使用模拟数据", value=bool(cfg.get("mock", True)))
+        mock = st.toggle("使用模拟数据", value=bool(cfg.get("mock", True)),
+                         help="开启后不调用微信接口、使用确定性模拟数据；接入真实公众号请关闭")
         if st.button("保存凭据", type="primary", key="save_creds"):
-            vals = {"appid": appid.strip(), "mock": mock}
+            vals = {"appid": appid.strip(), "mock": mock,
+                    "display_name": disp.strip()}
             if secret.strip():
                 vals["secret"] = secret.strip()
             _merge_account_settings(acc_name, **vals)
-            audit_log("save-credentials", acc_name)
+            audit_log("save-credentials", f"{acc_name} disp={disp.strip() or '-'} mock={mock}")
             st.cache_data.clear()
             st.success("已保存")
 

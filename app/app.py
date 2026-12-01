@@ -324,6 +324,14 @@ if not accts:
     st.warning("还没有账号数据：请先执行一次同步（python -m mpan.ingest sync）。")
     st.stop()
 
+def _disp(name: str) -> str:
+    """账号显示名：settings 里的 display_name 别名（管理面板可改），否则用内部名。"""
+    for a in CONF.get("accounts", []):
+        if a.get("name") == name and str(a.get("display_name", "") or "").strip():
+            return a["display_name"].strip()
+    return name
+
+
 b_brand, b_mode, b_val, b_acc, b_mgr = st.columns([2.6, 1.3, 1.3, 1.9, 0.95],
                                                   vertical_alignment="center")
 with b_brand:
@@ -362,8 +370,17 @@ with b_val:
         for name, s0, s1 in sems:
             if name == sem_label:
                 bounds, label = (s0, s1), name
+# v0.1.3：单账号部署不再显示账号下拉（避免「只有一个选项的选择器」）；显示名用 display_name 别名
+if len(accts) > 1:
+    acc_id, acc_name, acc_mock = st.selectbox(
+        "公众号", accts, format_func=lambda x: _disp(x[1]), label_visibility="collapsed")
+else:
+    acc_id, acc_name, acc_mock = accts[0]
 with b_acc:
-    acc_id, acc_name, acc_mock = st.selectbox("公众号", accts, format_func=lambda x: x[1])
+    if len(accts) > 1 or _disp(acc_name) != acc_name:
+        st.caption(f"**{_disp(acc_name)}**" + ("（模拟）" if acc_mock else ""))
+    elif acc_mock:
+        st.caption("**模拟数据**")
 with b_mgr:
     if st.button("管理 🔒" if _locked("管理") else "管理"):
         st.session_state["show_admin"] = True
@@ -636,7 +653,7 @@ if nav == NAV[5]:
                   help=f"含延迟 {len(delayed_shards)} 天；空日 {len(empty_shards)} 天")
         c5.metric("正文失败 / 死信", f"{n_body_fail} / {n_dead}",
                   help="死信不再重试，可在管理面板重置")
-        st.caption(f"账号：{acc_name} · {'模拟数据' if modes.get(acc_name) else '真实接口'} · 文章 {n_art} 篇"
+        st.caption(f"账号：{_disp(acc_name)} · {'模拟数据' if modes.get(acc_name) else '真实接口'} · 文章 {n_art} 篇"
                    + (f" · 延迟粉丝日 {delayed_fans} 天" if delayed_fans else ""))
         if last and last.message:
             st.caption("最近一次：" + last.message[:200])
