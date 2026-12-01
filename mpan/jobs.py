@@ -33,17 +33,17 @@ def _heartbeat_path() -> Path:
     return _root() / "data" / "worker.heartbeat"
 
 
-def enqueue_sync(account_name: str, by: str = "admin") -> Dict:
-    """投递一次同步任务；返回任务描述（含 id，便于页面轮询）。"""
+def enqueue_sync(account_name: str, by: str = "admin", full: bool = False) -> Dict:
+    """投递一次同步任务；full=True 表示从同步起点全量补齐（v0.1.2）。"""
     d = _jobs_dir()
     d.mkdir(parents=True, exist_ok=True)
     job = {"id": dt.datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3),
            "type": "sync", "account": account_name, "at": dt.datetime.now().isoformat(timespec="seconds"),
-           "by": by}
+           "by": by, "full": bool(full)}
     tmp = d / (job["id"] + ".tmp")
     tmp.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, d / (job["id"] + ".json"))
-    audit_log("job-enqueue", f"{account_name} by={by}")
+    audit_log("job-enqueue", f"{account_name} by={by} full={bool(full)}")
     return job
 
 

@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.1.2 — 2026-12-01 fresh-start 体验修复
+
+首次部署（新实例）初始化路径的四处阻断 + 一处配置合并 bug：
+
+### 修复
+- **配置合并顺序**：`load_config()` 的 settings.json 合并漏了 `llm` 段——面板保存的
+  LLM 配置刷新即丢；`sync` 段则是整体替换，settings 无该段时会抹掉 config.toml 里的
+  `[sync]`。现 sync / admin / llm 统一为「默认值 ← config.toml ← settings.json」三段合并。
+- **config.toml 目录化容错**：宿主机没先创建 config.toml 时，Docker 会把挂载点建成同名
+  目录，migrate 直接 `IsADirectoryError` 崩溃。现 `load_config` 对目录容错为未配置
+  （默认 Mock 配置开箱可跑）并在看板顶部提示修复命令；`docker/entrypoint.sh` 在
+  config.toml 缺失时自动从 example 生成（Mock 模式）。
+- **管理面板初始化死锁**：无管理员哈希 + 无访问密码时，「管理」页第一道访问密码框与
+  第二道解锁框都永远失败，而设置入口恰好在面板内。现：未配置任何认证时管理页跳过
+  第一道；无哈希时面板显示「完成初始化（设置管理员密码）」引导而非解锁框。
+- **同步起点不生效**：面板「立即补跑」只是最近 31 天增量，配置的起点只对 CLI `--full`
+  生效。「数据起点与同步」页新增**「从起点全量补齐」**按钮（投递 worker 的 full 任务，
+  worker 离线时页面内执行），并展示当前起点与官方数据范围提示。
+
+### 变更
+- `jobs.enqueue_sync(full=)` / `worker.sync_one_account(full=)` 支持全量任务；
+  `docker/entrypoint.sh` fresh-start 配置兜底。
+
+### 测试
+- 115 → **117 项**：`test_config_merge.py`（llm/sync 三段合并 + 目录化容错）。
 ## v0.1.1 — 2026-12-01 TOTP 面板绑定 + LLM 领域词表优化
 
 ### 功能

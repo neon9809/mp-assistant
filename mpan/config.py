@@ -128,10 +128,17 @@ def load_config() -> Dict[str, Any]:
     conf["accounts"] = []
     conf["periods"] = {}
     conf["settings_error"] = ""
-    if path.exists():
+    if path.is_file():
         user = tomllib.loads(path.read_text(encoding="utf-8"))
         for key, val in user.items():
             conf[key] = val
+    elif path.exists():
+        # v0.1.2 fresh-start：Docker 挂载陷阱——宿主机没有 config.toml 时 Docker 会把
+        # 挂载点建成同名目录。视为未配置：用默认 Mock 配置开箱启动，并给出可操作的提示。
+        conf["settings_error"] = (
+            "config.toml 是目录而非文件（宿主机未创建该文件时 Docker 挂载的典型产物）。"
+            "已使用默认模拟配置启动；请在宿主机执行 rm -rf config.toml && cp config.example.toml config.toml 后重启。"
+        )
     # settings.json 覆盖（凭据 / 同步起点 / 管理员密码）
     try:
         over = load_settings()
@@ -142,8 +149,11 @@ def load_config() -> Dict[str, Any]:
         for cfg in conf["accounts"]:
             if cfg.get("name") == name:
                 cfg.update(ov)
-    conf["sync"] = over.get("sync", {})
-    conf["admin"] = over.get("admin", {})
+    # v0.1.2：sync/admin/llm 改为「config.toml 为底、settings.json 覆盖」的三段合并，
+    # 此前 sync 整体替换会抹掉 config.toml 里的 [sync]，llm 则完全不被合并（面板保存刷新即丢）。
+    conf["sync"] = {**(conf.get("sync") or {}), **(over.get("sync") or {})}
+    conf["admin"] = {**(conf.get("admin") or {}), **(over.get("admin") or {})}
+    conf["llm"] = {**_DEFAULTS["llm"], **(conf.get("llm") or {}), **(over.get("llm") or {})}
     if over.get("periods"):
         conf["periods"] = over["periods"]  # 学期起止：管理员面板维护，覆盖 config.toml
     # v0.5.2：[auth] 三段合并 默认值 ← config.toml ← settings.json。

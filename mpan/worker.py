@@ -28,14 +28,22 @@ log = logging.getLogger("mpan.worker")
 SERVICE_INTERVAL_S = 30
 
 
-def sync_one_account(cfg: dict, trigger: str) -> str:
-    """同步一个账号：返回 ok / locked / error（不抛出）。"""
+def sync_one_account(cfg: dict, trigger: str, full: bool = False) -> str:
+    """同步一个账号：返回 ok / locked / error（不抛出）。
+
+    full=True（v0.1.2）：从同步起点（[sync].start_date 或 DATA_ORIGIN）全量补齐；
+    否则默认最近 31 天增量窗口。
+    """
     try:
         acc = ensure_account(cfg["name"], cfg.get("appid", ""), bool(cfg.get("mock", True)))
         client = make_client(cfg["name"], cfg.get("appid", ""), cfg.get("secret", ""),
                              bool(cfg.get("mock", True)), end=yesterday())
         with sync_lock():
-            run = sync_account(acc, client, trigger=trigger, with_followers=True)
+            start = None
+            if full:
+                from .config import sync_start as _sync_start
+                start = _sync_start(load_config())
+            run = sync_account(acc, client, trigger=trigger, with_followers=True, start=start)
         return "ok" if run.status in ("success", "partial") else "error"
     except SyncLocked as e:
         log.warning("跳过（已有同步在运行）: %s", e)
@@ -70,7 +78,7 @@ def service_jobs() -> str:
         log.warning("任务账号不存在，丢弃: %s", job.get("account"))
         jobs.finish_job(job)
         return "error"
-    result = sync_one_account(cfg, trigger="admin")
+    result = sync_one_account(cfg, trigger="admin", full=bool(job.get("full")))
     if result == "locked":
         jobs.release_job(job)   # 外部进程（CLI）正持锁：下个周期再试
     else:

@@ -26,7 +26,7 @@ import streamlit as st
 from mpan import jobs
 from mpan import llm as mpan_llm
 from mpan.config import _root, audit_log, load_config, load_settings, save_settings, sync_start
-from mpan.constants import PAGES
+from mpan.constants import DATA_ORIGIN, PAGES
 from mpan.db import Article, SyncRun, session
 from mpan.ingest import SyncLocked, reset_dead_letters, sync_account, sync_lock, yesterday
 from mpan.report import export_monthly
@@ -350,6 +350,23 @@ def _accounts_lookup() -> list:
             sx.close()
 
 
+def _admin_init(acc_name: str) -> None:
+    """v0.1.2 fresh-start：首次初始化——尚无管理员密码时引导设置（替代死锁的解锁框）。"""
+    st.warning("首次使用：请先设置管理员密码完成初始化，随后建议立即在「安全」页绑定 TOTP。")
+    np1 = st.text_input("设置管理员密码（至少 8 位）", type="password", key="__init_pw1__")
+    np2 = st.text_input("再输入一次", type="password", key="__init_pw2__")
+    if st.button("完成初始化", type="primary", key="__init_go__"):
+        if len(np1) < 8 or np1 != np2:
+            st.error("两次输入不一致或不足 8 位，未保存")
+        else:
+            from mpan.ingest import set_admin_password
+            set_admin_password(np1)
+            audit_log("admin-init", acc_name)
+            st.success("管理员密码已设置。请点击「管理」重新进入并用它解锁面板。")
+            st.session_state["show_admin"] = False
+            st.rerun()
+
+
 def _admin_unlock(conf: dict, acc_name: str) -> None:
     st.text_input("管理员密码", type="password", key="__admin_pw__")
     if st.button("解锁", type="primary", key="__admin_go__"):
@@ -374,7 +391,10 @@ def _admin_unlock(conf: dict, acc_name: str) -> None:
 
 def render_admin_dialog(acc_name: str, conf: dict):
     """管理员配置对话框（凭据/排除词/同步/学期/安全）。"""
-    if "管理" in protected_pages(conf) and not is_authed(conf) and not noauth_allowed(conf):
+    # v0.1.2：加了 gate_configured 条件——fresh start（未配置任何认证）时不再出现
+    # 永远验证失败的「访问密码」框，否则首次初始化会死锁。
+    if ("管理" in protected_pages(conf) and not is_authed(conf)
+            and not noauth_allowed(conf) and gate_configured(conf)):
         if _has_totp(conf):
             totp_form(conf, ctx="admin")
         else:
@@ -385,7 +405,12 @@ def render_admin_dialog(acc_name: str, conf: dict):
         return
 
     if not is_admin_authed(conf):
-        _admin_unlock(conf, acc_name)
+        # v0.1.2 fresh-start：还没有管理员密码时引导完成初始化（此前解锁框
+        # 对空哈希永远失败，而设置入口恰好在面板内，形成死锁）。
+        if not str((load_config().get("admin") or {}).get("password_hash", "") or "").strip():
+            _admin_init(acc_name)
+        else:
+            _admin_unlock(conf, acc_name)
         return
 
     cfg = next((a for a in conf["accounts"] if a["name"] == acc_name), conf["accounts"][0])
@@ -501,7 +526,7 @@ def render_admin_dialog(acc_name: str, conf: dict):
             if alive:
                 jobs.enqueue_sync(acc_name, by="admin")
                 st.session_state["_last_job_at"] = dt.datetime.now().isoformat(timespec="seconds")
-                st.success("已投递")
+                st.success("已投递（最近 31 天增量窗口）")
             else:
                 from mpan.db import ensure_account
                 from mpan.wechat_client import make_client
@@ -521,6 +546,34 @@ def render_admin_dialog(acc_name: str, conf: dict):
                     st.error("已有同步在运行")
                 except Exception as e:
                     st.error(f"同步失败：{e}")
+        st.caption(f"当前同步起点：{sync_start(conf).isoformat()}（官方逐篇数据起点 "
+                   f"{DATA_ORIGIN}；官方对超出可查窗口的日期无法返回数据）")
+        if st.button("从起点全量补齐", key="run_full", disabled=bool(pending),
+                     help="从同步起点回补到昨天的全部缺口（单轮上限 500 天，超出部分后续轮次自动接续）"):
+            if alive:
+                jobs.enqueue_sync(acc_name, by="admin", full=True)
+                st.session_state["_last_job_at"] = dt.datetime.now().isoformat(timespec="seconds")
+                st.success("已投递全量补齐（从起点回补，worker 执行，可离开页面）")
+            else:
+                from mpan.db import ensure_account
+                from mpan.wechat_client import make_client
+                try:
+                    with st.spinner("全量补齐中（可能需要数分钟）…"):
+                        c = load_config()
+                        ccfg = next(a for a in c["accounts"] if a["name"] == acc_name)
+                        acc = ensure_account(ccfg["name"], ccfg.get("appid", ""), ccfg.get("mock", True))
+                        cl = make_client(ccfg["name"], ccfg.get("appid", ""), ccfg.get("secret", ""),
+                                         ccfg.get("mock", True), end=yesterday())
+                        with sync_lock():
+                            run = sync_account(acc, cl, trigger="admin", with_followers=True,
+                                               start=sync_start(conf))
+                        audit_log("admin-full-sync", f"{acc_name}: {run.status}")
+                    st.cache_data.clear()
+                    st.success(f"全量补齐完成：{run.status}")
+                except SyncLocked:
+                    st.error("已有同步在运行")
+                except Exception as e:
+                    st.error(f"全量补齐失败：{e}")
         if pending:
             st.info("等待 worker 执行…")
         if "_last_job_at" in st.session_state or alive:
