@@ -88,7 +88,7 @@ api_key = ""             # 建议只在管理面板保存
 ```
 
 配置优先级：管理面板（settings.json，热生效）> config.toml。**config.toml 完全可选**：
-不提供时全部走面板配置（Mock 模式起步）；手动配置放 `config/config.toml`
+不提供时全部走面板配置（首次进入按引导新增账号，可选模拟数据）；手动配置放 `config/config.toml`
 （compose 已挂载 `./config:/app/config:ro`，也兼容项目根 `config.toml`）。
 AppSecret / TOTP / LLM Key 都建议只在管理面板保存（原子落盘 0600，不进 git）。
 

@@ -172,8 +172,7 @@ def load_config() -> Dict[str, Any]:
     # 此前 settings.json 一旦有 auth 段（如管理面板保存受保护页面）就会整体替换，
     # 把 config.toml 里的 totp_secret 丢掉、门禁被静默关闭。
     conf["auth"] = {**_DEFAULTS["auth"], **(conf.get("auth") or {}), **(over.get("auth") or {})}
-    if not conf["accounts"]:
-        conf["accounts"].append({"name": "模拟公众号", "appid": "", "secret": "", "mock": True})
+    # v0.1.6：不再注入内置模拟账号——无账号即空列表，看板与面板引导用户在面板新增。
     return conf
 
 

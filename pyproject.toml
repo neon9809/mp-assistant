@@ -1,6 +1,6 @@
 [project]
 name = "mp-assistant"
-version = "0.1.5"
+version = "0.1.6"
 description = "微信公众号运营数据整合分析：官方接口同步、口径可信的分析看板、关键词、选题助手与 Word 月报"
 readme = "README.md"
 requires-python = ">=3.9"

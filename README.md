@@ -25,7 +25,8 @@ datacube 接口同步**逐篇阅读数据**与**文章正文**，提供看板、
 
 ```bash
 git clone https://github.com/neon9809/mp-assistant.git && cd mp-assistant
-docker compose up -d                 # migrate → app(8501) + worker（Mock 模式起步）
+docker compose up -d                 # migrate → app(8501) + worker
+# 首次打开 8501：管理 → 设置管理员密码 → 新增账号（可选模拟数据或真实凭据）
 open http://localhost:8501
 ```
 
@@ -45,7 +46,7 @@ docker pull ghcr.io/neon9809/mp-assistant:latest
 ```bash
 git clone https://github.com/neon9809/mp-assistant.git && cd mp-assistant
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-python -m mpan.ingest sync   # Mock 模式开箱即跑；真实凭据在管理面板配置           # 同步（终点自动截断到昨日；缺口自动回补）
+python -m mpan.ingest sync   # 账号需先在管理面板新增（或 config.toml [[accounts]]）           # 同步（终点自动截断到昨日；缺口自动回补）
 python -m mpan.ingest status         # 水位 / 分片 / 正文失败状态
 python -m streamlit run app/app.py   # 看板 http://localhost:8501
 python -m mpan.worker                # 常驻 worker：每天 08:10 同步 + 补漏（推荐）

@@ -320,9 +320,6 @@ def render_rank_views(df: pd.DataFrame, acc_id: int, label: str,
 
 # ------------------------------------------------------------------ 品牌横幅 + 控件行
 accts = accounts()
-if not accts:
-    st.warning("还没有账号数据：请先执行一次同步（python -m mpan.ingest sync）。")
-    st.stop()
 
 def _disp(name: str) -> str:
     """账号显示名：settings 里的 display_name 别名（管理面板可改），否则用内部名。"""
@@ -343,6 +340,19 @@ def _is_mock(name: str) -> bool:
 
 b_brand, b_mode, b_val, b_acc, b_mgr = st.columns([2.6, 1.3, 1.3, 1.9, 0.95],
                                                   vertical_alignment="center")
+# v0.1.6：无账号时不再注入内置模拟账号——横幅与管理入口照常渲染，
+# 跳过口径控件与数据区，引导用户在管理面板完成初始化并新增账号。
+if not accts:
+    with b_acc:
+        st.caption("**未配置账号**")
+    with b_mgr:
+        if st.button("管理 🔒" if _locked("管理") else "管理"):
+            st.session_state["show_admin"] = True
+    if st.session_state.get("show_admin"):
+        render_admin_dialog("", CONF)
+    st.info("还没有任何公众号账号。点击右上角「管理」完成首次初始化，"
+            "然后在「公众号凭据」新增账号（可选模拟数据或真实凭据），保存后即可开始同步与分析。")
+    st.stop()
 with b_brand:
     st.markdown(
         '<div class="brand-bar"><div class="brand-logo">析</div><div>'

@@ -61,7 +61,8 @@ def test_config_toml_as_directory_falls_back(tmp_path, monkeypatch):
     from mpan.config import load_config
     conf = load_config()
     assert "目录" in conf["settings_error"]
-    assert conf["accounts"] and conf["accounts"][0].get("mock") is True
+    # v0.1.6：不注入内置模拟账号，无配置即无账号（看板/面板引导新增）
+    assert conf["accounts"] == []
     assert conf["llm"]["enabled"] is False
 
 

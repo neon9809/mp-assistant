@@ -4,12 +4,13 @@
 # 单库多账号：所有公众号数据按 account 隔离存在同一个库里
 db_url = "sqlite:///data/mpan.db"
 
-# 可配置多个公众号（当前先接一个）
-[[accounts]]
-name = "示例账号"
-appid = ""          # 管理员在 公众平台-设置与开发-开发者中心 获取
-secret = ""         # AppSecret 重置后只显示一次，注意保存
-mock = true         # 拿到凭据前保持 true（模拟数据跑通全流程）
+# 账号配置完全可选：推荐直接在 管理面板-公众号凭据 新增（保存到 settings.json，可随时增删）。
+# 如需写在这里，取消注释并按需修改；支持多个 [[accounts]]。
+# [[accounts]]
+# name = "示例账号"
+# appid = ""          # 管理员在 公众平台-设置与开发-开发者中心 获取
+# secret = ""         # AppSecret 重置后只显示一次，注意保存
+# mock = true         # 拿到凭据前保持 true（模拟数据跑通全流程）
 
 # 可选：大模型辅助分析（OpenAI 兼容接口，智谱/DeepSeek 等均可，自己配 Key）
 [llm]
