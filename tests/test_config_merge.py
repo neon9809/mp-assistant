@@ -63,3 +63,17 @@ def test_config_toml_as_directory_falls_back(tmp_path, monkeypatch):
     assert "目录" in conf["settings_error"]
     assert conf["accounts"] and conf["accounts"][0].get("mock") is True
     assert conf["llm"]["enabled"] is False
+
+
+def test_config_subdirectory_probe(tmp_path, monkeypatch):
+    """config/config.toml 子目录探测（Docker ./config 目录挂载的推荐位置）。"""
+    monkeypatch.setenv("MPAN_ROOT", str(tmp_path))
+    sub = tmp_path / "config"
+    sub.mkdir(exist_ok=True)
+    (sub / "config.toml").write_text(
+        '[llm]\nenabled = true\nmodel = "sub-model"\n', encoding="utf-8")
+    from mpan.config import load_config
+    conf = load_config()
+    assert conf["llm"]["enabled"] is True
+    assert conf["llm"]["model"] == "sub-model"
+    assert not conf["settings_error"]

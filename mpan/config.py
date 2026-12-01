@@ -123,21 +123,25 @@ def audit_log(action: str, detail: str = "") -> None:
 
 
 def load_config() -> Dict[str, Any]:
-    path = _root() / "config.toml"
     conf: Dict[str, Any] = {k: dict(v) if isinstance(v, dict) else v for k, v in _DEFAULTS.items()}
     conf["accounts"] = []
     conf["periods"] = {}
     conf["settings_error"] = ""
-    if path.is_file():
-        user = tomllib.loads(path.read_text(encoding="utf-8"))
+    # v0.1.5：config.toml 可选化——依次探测项目根 config.toml 与 config/config.toml（Docker
+    # 推荐挂载 ./config:/app/config:ro，宿主机目录不存在时 Docker 自动建空目录，天然回退默认）。
+    candidates = [_root() / "config.toml", _root() / "config" / "config.toml"]
+    cfg_path = next((p for p in candidates if p.is_file()), None)
+    if cfg_path is not None:
+        user = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
         for key, val in user.items():
             conf[key] = val
-    elif path.exists():
-        # v0.1.2 fresh-start：Docker 挂载陷阱——宿主机没有 config.toml 时 Docker 会把
-        # 挂载点建成同名目录。视为未配置：用默认 Mock 配置开箱启动，并给出可操作的提示。
+    elif (_root() / "config.toml").exists():
+        # Docker 单文件挂载陷阱的兜底：宿主机没先创建文件时挂载点被建成同名目录。
+        # 视为未配置：用默认 Mock 配置开箱启动，并给出可操作的提示（推荐改用 ./config/ 目录挂载）。
         conf["settings_error"] = (
             "config.toml 是目录而非文件（宿主机未创建该文件时 Docker 挂载的典型产物）。"
-            "已使用默认模拟配置启动；请在宿主机执行 rm -rf config.toml && cp config.example.toml config.toml 后重启。"
+            "已使用默认模拟配置启动；config.toml 现已可选——管理面板可完成全部日常配置，"
+            "手动配置请改挂载 ./config 目录并把文件放 config/config.toml。"
         )
     # settings.json 覆盖（凭据 / 同步起点 / 管理员密码）
     try:

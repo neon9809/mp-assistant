@@ -332,6 +332,15 @@ def _disp(name: str) -> str:
     return name
 
 
+def _is_mock(name: str) -> bool:
+    """账号是否模拟模式：读配置真源（settings 合并后），不依赖 DB 标志（v0.1.5，
+    此前凭据页关闭模拟后 DB 标志要等下一轮同步才翻正，显示滞后）。"""
+    for a in CONF.get("accounts", []):
+        if a.get("name") == name:
+            return bool(a.get("mock", True))
+    return True
+
+
 b_brand, b_mode, b_val, b_acc, b_mgr = st.columns([2.6, 1.3, 1.3, 1.9, 0.95],
                                                   vertical_alignment="center")
 with b_brand:
@@ -372,14 +381,14 @@ with b_val:
                 bounds, label = (s0, s1), name
 # v0.1.3：单账号部署不再显示账号下拉（避免「只有一个选项的选择器」）；显示名用 display_name 别名
 if len(accts) > 1:
-    acc_id, acc_name, acc_mock = st.selectbox(
+    acc_id, acc_name, _ = st.selectbox(
         "公众号", accts, format_func=lambda x: _disp(x[1]), label_visibility="collapsed")
 else:
-    acc_id, acc_name, acc_mock = accts[0]
+    acc_id, acc_name, _ = accts[0]
 with b_acc:
-    if len(accts) > 1 or _disp(acc_name) != acc_name:
-        st.caption(f"**{_disp(acc_name)}**" + ("（模拟）" if acc_mock else ""))
-    elif acc_mock:
+    if len(accts) > 1 or _disp(acc_name) != acc_name or _is_mock(acc_name):
+        st.caption(f"**{_disp(acc_name)}**" + ("（模拟）" if _is_mock(acc_name) else ""))
+    elif _is_mock(acc_name):
         st.caption("**模拟数据**")
 with b_mgr:
     if st.button("管理 🔒" if _locked("管理") else "管理"):
@@ -638,7 +647,7 @@ if nav == NAV[5]:
             delayed_fans = (s.query(DailyAccount)
                             .filter(DailyAccount.account_id == acc_id, DailyAccount.is_delay == True).count())  # noqa: E712
             from mpan.db import Account
-            modes = {a.name: a.mock for a in s.query(Account).all()}
+            modes = {a.name: a.mock for a in s.query(Account).all()}  # noqa: F841 保留供扩展；显示判定已改用 _is_mock（配置真源）
         finally:
             s.close()
 
@@ -653,7 +662,7 @@ if nav == NAV[5]:
                   help=f"含延迟 {len(delayed_shards)} 天；空日 {len(empty_shards)} 天")
         c5.metric("正文失败 / 死信", f"{n_body_fail} / {n_dead}",
                   help="死信不再重试，可在管理面板重置")
-        st.caption(f"账号：{_disp(acc_name)} · {'模拟数据' if modes.get(acc_name) else '真实接口'} · 文章 {n_art} 篇"
+        st.caption(f"账号：{_disp(acc_name)} · {'模拟数据' if _is_mock(acc_name) else '真实接口'} · 文章 {n_art} 篇"
                    + (f" · 延迟粉丝日 {delayed_fans} 天" if delayed_fans else ""))
         if last and last.message:
             st.caption("最近一次：" + last.message[:200])

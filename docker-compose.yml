@@ -11,7 +11,7 @@ services:
     command: ["python", "scripts/migrate.py"]
     volumes:
       - ./data:/app/data
-      - ./config.toml:/app/config.toml:ro
+      - ./config:/app/config:ro   # config.toml 可选：放 config/config.toml；不提供则全部用管理面板配置
     environment:
       - TZ=Asia/Shanghai
     restart: "no"
@@ -23,7 +23,7 @@ services:
       - "8501:8501"
     volumes:
       - ./data:/app/data
-      - ./config.toml:/app/config.toml:ro
+      - ./config:/app/config:ro   # config.toml 可选：放 config/config.toml；不提供则全部用管理面板配置
     environment:
       - TZ=Asia/Shanghai
       - MPAN_SKIP_MIGRATE=1
@@ -44,7 +44,7 @@ services:
     command: ["python", "-m", "mpan.worker"]
     volumes:
       - ./data:/app/data
-      - ./config.toml:/app/config.toml:ro
+      - ./config:/app/config:ro   # config.toml 可选：放 config/config.toml；不提供则全部用管理面板配置
     environment:
       - TZ=Asia/Shanghai
       - MPAN_SKIP_MIGRATE=1

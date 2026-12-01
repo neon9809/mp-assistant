@@ -25,10 +25,13 @@ datacube 接口同步**逐篇阅读数据**与**文章正文**，提供看板、
 
 ```bash
 git clone https://github.com/neon9809/mp-assistant.git && cd mp-assistant
-cp config.example.toml config.toml   # 按需填写（Mock 模式可不填凭据）
-docker compose up -d                 # migrate → app(8501) + worker
+docker compose up -d                 # migrate → app(8501) + worker（Mock 模式起步）
 open http://localhost:8501
 ```
+
+**config.toml 完全可选**：所有日常配置（账号凭据、同步起点、学期、TOTP、LLM、词表、
+多账号）都能在管理面板完成并持久化；需要手动配置时，把文件放 `config/config.toml`
+（compose 已挂载 `./config:/app/config:ro`，双路径自动探测）。
 
 compose 同时带 `image` 与 `build`：本地有源码时自动构建；发布后把 `image` 换成你的
 GHCR 地址即可免构建。镜像多架构（`linux/amd64` + `linux/arm64`）：
@@ -42,9 +45,7 @@ docker pull ghcr.io/neon9809/mp-assistant:latest
 ```bash
 git clone https://github.com/neon9809/mp-assistant.git && cd mp-assistant
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-cp config.example.toml config.toml   # 按需填写
-
-python -m mpan.ingest sync           # 同步（终点自动截断到昨日；缺口自动回补）
+python -m mpan.ingest sync   # Mock 模式开箱即跑；真实凭据在管理面板配置           # 同步（终点自动截断到昨日；缺口自动回补）
 python -m mpan.ingest status         # 水位 / 分片 / 正文失败状态
 python -m streamlit run app/app.py   # 看板 http://localhost:8501
 python -m mpan.worker                # 常驻 worker：每天 08:10 同步 + 补漏（推荐）
@@ -118,7 +119,7 @@ mpan/report.py          Word 月报
 app/                    Streamlit 看板（app.py + data_access / ui_charts / admin_ui）
 ```
 
-多账号：`config.toml` 里 `[[accounts]]` 追加即可，数据按账号隔离，看板顶部切换。
+多账号：`config.toml` 写多个 `[[accounts]]`，或直接在管理面板「公众号凭据」新增；数据按账号隔离，看板顶部切换（单账号不显示切换器）。
 
 ## 安全
 

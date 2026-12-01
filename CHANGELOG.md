@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.1.5 — 2026-12-01 config.toml 可选化 + 模拟标志实时显示
+
+### 变更
+- **config.toml 完全可选，部署零前置**：所有日常配置（账号凭据、多账号、同步起点、
+  学期、TOTP、按页门禁、LLM、领域词表、报告导出）都能在管理面板完成并持久化。
+  不提供 config.toml 时以默认 Mock 配置开箱启动。
+  - `load_config` 双路径探测：项目根 `config.toml` 或 `config/config.toml`（Docker 推荐
+    挂载 `./config:/app/config:ro`——宿主机目录不存在时 Docker 自动建空目录，天然回退默认，
+    彻底规避「单文件挂载点被建成目录」的 IsADirectoryError 陷阱）；
+  - `docker-compose.yml` 三处挂载改为 `./config` 目录式；
+  - entrypoint 移除自动生成逻辑，目录化残留改为打印迁移指引；
+  - README / DEPLOYMENT 同步更新（快速开始不再需要 cp 配置文件）。
+- **模拟标志显示实时化（方案 B）**：顶部账号标注与系统状态页的「模拟数据/真实接口」
+  改读配置真源（settings 合并后的 mock），不再依赖 DB Account 标志——此前凭据页关闭
+  模拟后要等下一轮同步 DB 翻正，显示滞后一轮。
+
+### 测试
+- 117 → **119 项**：`test_config_subdirectory_probe`（子目录探测）；
+  `test_config_toml_as_directory_falls_back` 适配新提示文案。
 ## v0.1.4 — 2026-12-01 多账号管理 UI
 
 ### 功能

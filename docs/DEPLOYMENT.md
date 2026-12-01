@@ -57,7 +57,7 @@ python scripts/migrate.py                 # 幂等迁移（可重复执行）
 50 7 * * * cd ~/mp-assistant && .venv/bin/python scripts/backup_db.py    # 每日备份
 ```
 
-## 4. 配置说明（config.toml）
+## 4. 配置说明（config.toml 可选，日常配置用管理面板）
 
 ```toml
 [auth]
@@ -87,8 +87,10 @@ model = "glm-4-flash"
 api_key = ""             # 建议只在管理面板保存
 ```
 
-配置优先级：管理面板（settings.json，热生效）> config.toml。AppSecret / TOTP / LLM Key
-都建议只在管理面板保存（原子落盘 0600，不进 git）。
+配置优先级：管理面板（settings.json，热生效）> config.toml。**config.toml 完全可选**：
+不提供时全部走面板配置（Mock 模式起步）；手动配置放 `config/config.toml`
+（compose 已挂载 `./config:/app/config:ro`，也兼容项目根 `config.toml`）。
+AppSecret / TOTP / LLM Key 都建议只在管理面板保存（原子落盘 0600，不进 git）。
 
 ## 5. 接入真实数据
 
