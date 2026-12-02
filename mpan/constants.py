@@ -6,7 +6,7 @@ from collections import OrderedDict
 
 APP_NAME = "公众号分析助手"
 APP_EN = "mp-assistant"
-APP_VER = "v0.1.9"
+APP_VER = "v0.1.10"
 
 # 官方逐篇数据起点（getarticletotaldetail）
 DATA_ORIGIN = "2025-11-01"

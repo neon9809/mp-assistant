@@ -478,6 +478,49 @@ def _accounts_manage_panel(conf: dict) -> None:
         st.caption("暂无可删除的账号")
 
 
+def _as_date(v) -> dt.date | None:
+    """data_editor 的日期列返回值不一定是 date：已有行是 date/Timestamp，**空表新增行是 ISO 字符串**
+    （Streamlit 把无类型空列当作 EMPTY，原样回传前端值）。统一归一；空值返回 None，无法识别抛 ValueError。"""
+    if v is None or (not isinstance(v, str) and pd.isna(v)):
+        return None
+    if isinstance(v, dt.datetime):
+        return v.date()
+    if isinstance(v, dt.date):
+        return v
+    s = str(v).strip()
+    if not s:
+        return None
+    return dt.date.fromisoformat(s[:10])
+
+
+def _periods_frame(base: list) -> pd.DataFrame:
+    """学期编辑器的初始表：空表也标明日期列类型，否则新增行日期会以字符串返回（见 _as_date）。"""
+    frame = pd.DataFrame(base, columns=["学期", "开始", "结束"])
+    if frame.empty:
+        frame = frame.astype({"开始": "date32[pyarrow]", "结束": "date32[pyarrow]"})
+    return frame
+
+
+def _periods_from_frame(edited: pd.DataFrame):
+    """编辑器表格 → (periods 字典, 错误说明列表)。忽略未填完整的行；开始晚于结束或日期无法识别的行进 errors。"""
+    periods, errors = {}, []
+    for _, r in edited.iterrows():
+        nm = str(r["学期"]).strip() if pd.notna(r["学期"]) else ""
+        try:
+            sd, ed = _as_date(r["开始"]), _as_date(r["结束"])
+        except ValueError:
+            if nm:
+                errors.append(f"{nm}（日期无法识别）")
+            continue
+        if not nm or sd is None or ed is None:
+            continue
+        if sd > ed:
+            errors.append(f"{nm}（开始晚于结束）")
+            continue
+        periods[nm] = [sd.isoformat(), ed.isoformat()]
+    return periods, errors
+
+
 def render_admin_dialog(acc_name: str, conf: dict):
     """通过门禁后，仅执行选中的管理任务。"""
     # v0.1.2：加了 gate_configured 条件——fresh start（未配置任何认证）时不再出现
@@ -736,7 +779,7 @@ def render_admin_dialog(acc_name: str, conf: dict):
         base = [{"学期": nm, "开始": dt.date.fromisoformat(sp[0]), "结束": dt.date.fromisoformat(sp[1])}
                 for nm, sp in (conf.get("periods") or {}).items()]
         edited = st.data_editor(
-            pd.DataFrame(base, columns=["学期", "开始", "结束"]),
+            _periods_frame(base),
             num_rows="dynamic", width="stretch", hide_index=True, key="periods_editor",
             column_config={
                 "学期": st.column_config.TextColumn("学期名称", width="medium"),
@@ -745,18 +788,9 @@ def render_admin_dialog(acc_name: str, conf: dict):
             },
         )
         if st.button("保存学期起止", type="primary", key="save_periods"):
-            periods_new, bad = {}, []
-            for _, r in edited.iterrows():
-                nm = str(r["学期"]).strip() if pd.notna(r["学期"]) else ""
-                sd, ed = r["开始"], r["结束"]
-                if not nm or pd.isna(sd) or pd.isna(ed):
-                    continue
-                if sd > ed:
-                    bad.append(nm)
-                    continue
-                periods_new[nm] = [sd.isoformat(), ed.isoformat()]
+            periods_new, bad = _periods_from_frame(edited)
             if bad:
-                st.error(f"开始晚于结束，未保存：{'、'.join(bad)}")
+                st.error(f"未保存，请修正：{'、'.join(bad)}")
             else:
                 s = load_settings()
                 s["periods"] = periods_new
