@@ -25,7 +25,7 @@ import streamlit as st
 
 from mpan import jobs
 from mpan import llm as mpan_llm
-from mpan.config import _root, audit_log, load_config, load_settings, save_settings, sync_start
+from mpan.config import audit_log, load_config, load_settings, save_settings, sync_start
 from mpan.constants import DATA_ORIGIN, PAGES
 from mpan.db import Article, SyncRun, session
 from mpan.ingest import SyncLocked, reset_dead_letters, sync_account, sync_lock, yesterday
@@ -109,14 +109,15 @@ def is_authed(conf: dict) -> bool:
 
 
 def is_admin_authed(conf: dict) -> bool:
-    """管理员解锁态：有门禁 → 1 天有效的管理员令牌；无门禁 → 会话标记。"""
-    tk = trust_tokens(conf)
-    if tk is None:
-        return bool(st.session_state.get("__admin__"))
-    tok = st.session_state.get("__admin_tok__")
-    if tok and tk.verify_admin(tok, dt.datetime.now()):
+    """无门禁的凭证只存在服务端会话中，不接受浏览器令牌。"""
+    session_only = not gate_configured(conf)
+    slot = "__admin__" if session_only else "__admin_tok__"
+    tok = st.session_state.get(slot)
+    if isinstance(tok, str) and TrustTokens.from_conf(conf).verify_admin(
+        tok, dt.datetime.now(), _current_admin_hash(), session_only=session_only
+    ):
         return True
-    st.session_state.pop("__admin_tok__", None)
+    st.session_state.pop(slot, None)
     return False
 
 
@@ -168,7 +169,7 @@ def sync_trust(conf: dict) -> None:
         elif t:
             st.session_state["__trust_prev__"] = t    # 过期但可能仍活跃：留给下次验证延续计数
         a = str(data.get("admin") or "")
-        if a and tk.verify_admin(a, now) and not st.session_state.get("__admin_tok__"):
+        if a and tk.verify_admin(a, now, _current_admin_hash()) and not st.session_state.get("__admin_tok__"):
             st.session_state["__admin_tok__"] = a
             changed = True
         if changed:
@@ -218,16 +219,14 @@ def _totp_component(key: str, label: str):
         comp = components.declare_component("totp_input", path=str(path))
         return comp(key=key, label=label, default=None)
     except Exception:
-        st.text_input(label, max_chars=6, key=key + "_fallback")
-        return None
+        code = st.text_input(label, max_chars=6, key=key + "_fallback",
+                             help="输入 6 位数字后按回车提交")
+        return code if len(code) == 6 and code.isascii() and code.isdigit() else None
 
 
 def _verify_password_input(conf: dict, pw: str) -> bool:
-    password_hash = str((conf.get("admin") or {}).get("password_hash", "") or "")
     plain_password = str((conf.get("auth") or {}).get("password", "") or "")
-    if password_hash:
-        return verify_password(pw, password_hash)
-    return bool(plain_password) and hmac.compare_digest(pw, plain_password)
+    return bool(plain_password) and hmac.compare_digest(pw.encode(), plain_password.encode())
 
 
 def _fail(ctx: str, msg: str) -> None:
@@ -315,20 +314,29 @@ def locked_page(conf: dict, label: str) -> None:
 
 
 # ---------------------------------------------------------------- 管理员
-def admin_verify(pw: str) -> bool:
-    """管理员密码：只认 settings.json 的独立哈希；遗留 SHA-256 命中后自动升级。"""
+def _current_admin_hash() -> str:
+    # CLI password changes cannot clear Streamlit's cached dashboard configuration.
     conf = load_config()
-    stored = str((conf.get("admin") or {}).get("password_hash", "") or "")
-    if not stored:
-        return False
+    return str((conf.get("admin") or {}).get("password_hash") or "")
+
+
+def _verified_admin_hash(pw: str) -> str:
+    stored = _current_admin_hash()
     if verify_password(pw, stored):
         if needs_upgrade(stored):
             s = load_settings()
-            s.setdefault("admin", {})["password_hash"] = hash_password(pw)
+            if (s.get("admin") or {}).get("password_hash", stored) != stored:
+                return ""
+            stored = hash_password(pw)
+            s.setdefault("admin", {})["password_hash"] = stored
             save_settings(s)
             audit_log("admin-passwd", "遗留哈希已升级为 Argon2/PBKDF2")
-        return True
-    return False
+        return stored
+    return ""
+
+
+def admin_verify(pw: str) -> bool:
+    return bool(_verified_admin_hash(pw))
 
 
 def _merge_account_settings(name: str, **vals) -> None:
@@ -351,20 +359,8 @@ def _accounts_lookup() -> list:
 
 
 def _admin_init(acc_name: str) -> None:
-    """v0.1.2 fresh-start：首次初始化——尚无管理员密码时引导设置（替代死锁的解锁框）。"""
-    st.warning("首次使用：请先设置管理员密码完成初始化，随后建议立即在「安全」页绑定 TOTP。")
-    np1 = st.text_input("设置管理员密码（至少 8 位）", type="password", key="__init_pw1__")
-    np2 = st.text_input("再输入一次", type="password", key="__init_pw2__")
-    if st.button("完成初始化", type="primary", key="__init_go__"):
-        if len(np1) < 8 or np1 != np2:
-            st.error("两次输入不一致或不足 8 位，未保存")
-        else:
-            from mpan.ingest import set_admin_password
-            set_admin_password(np1)
-            audit_log("admin-init", acc_name)
-            st.success("管理员密码已设置。请点击「管理」重新进入并用它解锁面板。")
-            st.session_state["show_admin"] = False
-            st.rerun()
+    st.warning("尚未初始化管理员。请部署者在可信主机的终端设置管理员密码，然后刷新页面。")
+    st.code("docker compose exec app python -m mpan.ingest admin-passwd")
 
 
 def _admin_unlock(conf: dict, acc_name: str) -> None:
@@ -373,15 +369,15 @@ def _admin_unlock(conf: dict, acc_name: str) -> None:
         wait = RATE.check("admin")
         if wait:
             st.error(f"尝试过多，{wait // 60 + 1} 分钟后再试")
-        elif admin_verify(st.session_state.get("__admin_pw__", "")):
+        elif stored := _verified_admin_hash(st.session_state.get("__admin_pw__", "")):
             RATE.reset("admin")
-            tk = trust_tokens(conf)
-            if tk is not None:
-                tok = tk.mint_admin(dt.datetime.now())
+            session_only = not gate_configured(conf)
+            tok = TrustTokens.from_conf(conf).mint_admin(dt.datetime.now(), stored, session_only=session_only)
+            if not session_only:
                 st.session_state["__admin_tok__"] = tok
                 st.session_state["__admin_out__"] = tok
             else:
-                st.session_state["__admin__"] = True
+                st.session_state["__admin__"] = tok
             audit_log("admin-unlock", acc_name)
             st.rerun()
         else:
@@ -483,7 +479,7 @@ def _accounts_manage_panel(conf: dict) -> None:
 
 
 def render_admin_dialog(acc_name: str, conf: dict):
-    """管理员配置对话框（凭据/排除词/同步/学期/安全）。"""
+    """通过门禁后，仅执行选中的管理任务。"""
     # v0.1.2：加了 gate_configured 条件——fresh start（未配置任何认证）时不再出现
     # 永远验证失败的「访问密码」框，否则首次初始化会死锁。
     if ("管理" in protected_pages(conf) and not is_authed(conf)
@@ -516,11 +512,15 @@ def render_admin_dialog(acc_name: str, conf: dict):
 
     cfg = next((a for a in conf["accounts"] if a["name"] == acc_name),
                conf["accounts"][0] if conf["accounts"] else {"name": acc_name, "mock": True})
-    t1, t2, t3, t4, t5, t_llm, t_topic, t_rep = st.tabs(
-        ["公众号凭据", "关键词排除", "数据起点与同步", "学期起止", "安全", "LLM 配置",
-         "专题榜单", "报告导出"])
+    with st.expander("首次使用指南"):
+        st.write("1. 在「公众号凭据」新增账号，或先用模拟数据试用。\n"
+                 "2. 切到目标账号，在「数据起点与同步」设置起点并立即补跑。\n"
+                 "3. 同步完成后查看看板，在「专题榜单」整理文章，或在「报告导出」下载月报。")
+    task = st.radio("选择管理任务", ["公众号凭据", "数据起点与同步", "关键词排除", "学期起止",
+                                   "专题榜单", "报告导出", "LLM 配置", "安全"],
+                    horizontal=True, key="admin_task")
 
-    with t1:
+    if task == "公众号凭据":
         _accounts_manage_panel(conf)
 
         st.divider()
@@ -542,7 +542,7 @@ def render_admin_dialog(acc_name: str, conf: dict):
             st.cache_data.clear()
             st.success("已保存")
 
-    with t2:
+    elif task == "关键词排除":
         stop = Path(__file__).resolve().parent.parent / "data" / "keyword_stoplist.json"
         try:
             words = json.loads(stop.read_text(encoding="utf-8")) if stop.exists() else []
@@ -620,7 +620,7 @@ def render_admin_dialog(acc_name: str, conf: dict):
                     else:
                         st.error(f"LLM 调用失败：{_mllm.LAST_ERROR}")
 
-    with t3:
+    elif task == "数据起点与同步":
         start = st.date_input("数据拉取起点", value=sync_start(conf))
         if st.button("保存起点", key="save_start"):
             s = load_settings()
@@ -732,7 +732,7 @@ def render_admin_dialog(acc_name: str, conf: dict):
             st.success(f"已重置 {n} 篇")
             st.rerun()
 
-    with t4:
+    elif task == "学期起止":
         base = [{"学期": nm, "开始": dt.date.fromisoformat(sp[0]), "结束": dt.date.fromisoformat(sp[1])}
                 for nm, sp in (conf.get("periods") or {}).items()]
         edited = st.data_editor(
@@ -766,7 +766,7 @@ def render_admin_dialog(acc_name: str, conf: dict):
                 audit_log("save-periods", f"{len(periods_new)} 学期")
                 st.success(f"已保存 {len(periods_new)} 个学期")
 
-    with t5:
+    elif task == "安全":
         np1 = st.text_input("新管理员密码", type="password", key="np1")
         np2 = st.text_input("确认新密码", type="password", key="np2")
         if st.button("设置管理员密码", type="primary", key="save_pw"):
@@ -777,7 +777,11 @@ def render_admin_dialog(acc_name: str, conf: dict):
             else:
                 from mpan.ingest import set_admin_password
                 set_admin_password(np1)
-                st.success("已设置")
+                st.session_state.pop("__admin__", None)
+                st.session_state.pop("__admin_tok__", None)
+                if gate_configured(conf):
+                    st.session_state["__admin_out__"] = ""
+                st.rerun()
 
         st.divider()
         st.subheader("需要验证的页面")
@@ -863,7 +867,7 @@ def render_admin_dialog(acc_name: str, conf: dict):
                         st.rerun()
 
     # ---------------------------------------------------------------- LLM 配置（v0.5.4）
-    with t_llm:
+    elif task == "LLM 配置":
         st.caption("OpenAI 兼容接口（智谱 / DeepSeek 等，自配 Key）。LLM 只在两个显式按钮处被调用"
                    "（榜单总结、选题建议，每日限额）；同步与全部统计指标均为本地计算，不依赖 LLM。")
         cur_llm = load_config().get("llm", {}) or {}
@@ -930,26 +934,28 @@ def render_admin_dialog(acc_name: str, conf: dict):
                            "新类别已生效（审计日志可查）。")
 
     # ---------------------------------------------------------------- 专题榜单（v0.5.6）
-    with t_topic:
+    elif task == "专题榜单":
         from mpan.db import (
             Account,
-            TopicBoardItem,
             add_topic_items,
             create_topic_board,
             delete_topic_board,
             list_topic_boards,
             remove_topic_items,
             search_articles_by_title,
+            topic_board_members,
         )
         st.caption("创建专题榜单（自选文章集合），在看板「专题榜单」页查看；子榜口径与「榜单」页一致。"
                    "删除榜单会同时移除成员关系（文章本身不受影响）。")
         s_tb = session()
         try:
             acc_row = s_tb.query(Account).filter_by(name=acc_name).first()
-            acc_id_tb = acc_row.id if acc_row else 0
+            acc_id_tb = acc_row.id if acc_row else None
         finally:
             s_tb.close()
-        boards = list_topic_boards(acc_id_tb)
+        if acc_id_tb is None:
+            st.warning("找不到当前账号，请重新选择账号。")
+            return
         new_name = st.text_input("新榜单名称", key="tb_new", placeholder="如：开学季专题")
         if st.button("创建榜单", type="primary", key="tb_create"):
             if not new_name.strip():
@@ -963,88 +969,106 @@ def render_admin_dialog(acc_name: str, conf: dict):
                 except ValueError as e:
                     st.error(str(e))
         st.divider()
+        boards = list_topic_boards(acc_id_tb)
         if not boards:
             st.caption("还没有专题榜单，先在上面创建一个。")
         else:
-            names = [b[1] for b in boards]
-            pick = st.selectbox("选择要管理的榜单", names, key="tb_pick")
-            board_id = next(b[0] for b in boards if b[1] == pick)
+            names = {bid: name for bid, name, _ in boards}
+            board_id = st.selectbox("选择要管理的榜单", list(names), format_func=names.get,
+                                    key=f"tb_pick_{acc_id_tb}")
+            pick = names[board_id]
+            scope = f"{acc_id_tb}_{board_id}"
             st.subheader("添加成员")
-            q = st.text_input("搜索推文标题关键词（留空 = 最新 30 篇）", key="tb_q")
-            if st.button("搜索推文", key="tb_search"):
-                st.session_state["tb_hits"] = search_articles_by_title(acc_id_tb, q.strip())
-            hits = st.session_state.get("tb_hits", [])
+            q = st.text_input("搜索推文标题关键词（留空 = 最新 30 篇）", key=f"tb_q_{scope}")
+            if st.button("搜索推文", key=f"tb_search_{scope}"):
+                st.session_state["tb_search_result"] = (scope, search_articles_by_title(acc_id_tb, q.strip()))
+            hit_scope, hits = st.session_state.get("tb_search_result", (None, []))
+            hits = hits if hit_scope == scope else []
             if hits:
-                label_map = {f"{d}｜{t[:36]}": aid for aid, _mid, t, d in hits}
-                chosen = st.multiselect("勾选要加入的推文", list(label_map.keys()),
-                                        key="tb_ms", placeholder="搜索后在勾选加入")
-                if st.button("加入所选推文", type="primary", key="tb_add"):
-                    n = add_topic_items(board_id, [label_map[o] for o in chosen])
+                labels = {aid: f"{d}｜{t[:36]} (#{aid})" for aid, _mid, t, d in hits}
+                chosen = st.multiselect("勾选要加入的推文", list(labels), format_func=labels.get,
+                                        key=f"tb_ms_{scope}", placeholder="搜索后勾选加入")
+                if st.button("加入所选推文", type="primary", key=f"tb_add_{scope}", disabled=not chosen):
+                    n = add_topic_items(board_id, chosen)
                     audit_log("topic-add", f"{pick}: +{n} 篇")
-                    st.session_state["tb_hits"] = []
+                    st.session_state.pop("tb_search_result", None)
                     st.cache_data.clear()
                     st.success(f"已加入 {n} 篇")
             st.subheader("移除成员")
-            s_tb = session()
-            try:
-                members = (s_tb.query(Article)
-                           .join(TopicBoardItem, TopicBoardItem.article_id == Article.id)
-                           .filter(TopicBoardItem.board_id == board_id)
-                           .order_by(Article.publish_date.desc()).all())
-            finally:
-                s_tb.close()
-            member_labels = {f"{a.publish_date}｜{a.title[:36]}": a.id for a in members}
+            members = topic_board_members(board_id)
+            member_labels = {aid: f"{d}｜{t[:36]} (#{aid})" for aid, t, d in members}
             st.caption(f"当前成员 {len(members)} 篇")
             if members:
-                rm = st.multiselect("勾选要移除的文章", list(member_labels.keys()), key="tb_rm")
-                if st.button("移除所选", key="tb_rm_go"):
-                    n = remove_topic_items(board_id, [member_labels[o] for o in rm])
+                rm = st.multiselect("勾选要移除的文章", list(member_labels), format_func=member_labels.get,
+                                    key=f"tb_rm_{scope}")
+                if st.button("移除所选", key=f"tb_rm_go_{scope}", disabled=not rm):
+                    n = remove_topic_items(board_id, rm)
                     audit_log("topic-remove", f"{pick}: -{n} 篇")
                     st.cache_data.clear()
                     st.success(f"已移除 {n} 篇")
             st.divider()
-            del_pick = st.selectbox("删除榜单", names, key="tb_del")
-            confirm = st.checkbox("我确认删除该榜单及其全部成员关系", key="tb_del_ck")
-            if st.button("删除榜单", key="tb_del_go", disabled=not confirm):
+            confirm = st.checkbox(f"我确认删除「{pick}」及其全部成员关系", key=f"tb_del_ck_{scope}")
+            if st.button("删除榜单", key=f"tb_del_go_{scope}", disabled=not confirm):
                 n = delete_topic_board(board_id)
-                audit_log("topic-delete", f"{del_pick}（成员 {n}）")
+                audit_log("topic-delete", f"{acc_name}/{pick} #{board_id}（成员 {n}）")
+                st.session_state.pop("tb_search_result", None)
                 st.cache_data.clear()
-                st.success(f"已删除「{del_pick}」")
+                st.success(f"已删除「{pick}」")
 
     # ---------------------------------------------------------------- 报告导出（v0.5.4）
-    with t_rep:
-        st.caption("导出 Word 月报：与命令行 python -m mpan.report --month 同一数据管线"
-                   "（read_user 口径 + 报告月下月节点）。生成约需几秒。")
-        from data_access import months_with_data
-        months = months_with_data()
-        pick = st.selectbox("报告月份", months or [dt.date.today().strftime("%Y-%m")],
-                            index=max(0, len(months) - 1), key="rep_month")
-        if st.button("生成 Word 月报", type="primary", key="rep_go"):
-            try:
-                y, m = int(pick[:4]), int(pick[5:])
-                path = export_monthly(y, m)
-                audit_log("export-report", pick)
-                st.success(f"已生成：{Path(path).name}")
-                st.download_button(
-                    "下载 Word 月报",
-                    data=Path(path).read_bytes(),
-                    file_name=Path(path).name,
-                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                    key=f"rep_dl_{pick}")
-            except Exception as e:
-                st.error(f"导出失败：{e}")
-        rep_dir = _root() / "data" / "reports"
-        files = sorted(rep_dir.glob("*.docx"), reverse=True) if rep_dir.exists() else []
-        if files:
-            st.divider()
-            st.caption("历史报告（服务器 data/reports/，保留最近 12 份入口）")
-            for f in files[:12]:
-                c1, c2 = st.columns([4, 1])
-                c1.write(f.name)
-                c2.download_button("下载", data=f.read_bytes(), file_name=f.name,
-                                   key=f"rep_dl_file_{f.name}")
+    elif task == "报告导出":
+        _report_panel(acc_name)
 
     st.divider()
     if st.button("关闭", key="close_admin"):
         st.session_state["show_admin"] = False
         st.rerun()
+
+
+def _report_panel(acc_name: str):
+    from mpan.report import report_history, report_months
+
+    account_id = next((a[0] for a in _accounts_lookup() if a[1] == acc_name), None)
+    if account_id is None:
+        st.warning("找不到当前账号，请重新选择账号。")
+        return
+    st.caption(f"当前账号：{acc_name}。报告使用各篇最新快照的阅读人数。")
+    mode = st.radio("月报操作", ["生成月报", "下载历史报告"], horizontal=True)
+    if mode == "生成月报":
+        try:
+            months = report_months(account_id, account_name=acc_name)
+        except ValueError as e:
+            st.warning(str(e))
+            return
+        if not months:
+            st.info("当前账号暂无文章，请先在「数据起点与同步」拉取数据。")
+            return
+        pick = st.selectbox("报告月份", months, index=len(months) - 1, key=f"rep_month_{account_id}")
+        if not st.button("生成 Word 月报", type="primary", key="rep_go"):
+            return
+        y, m = map(int, pick.split("-"))
+        try:
+            file = Path(export_monthly(y, m, account_id=account_id, account_name=acc_name))
+        except Exception as e:
+            st.error(f"导出失败：{e}")
+            return
+        audit_log("export-report", f"{acc_name} #{account_id} {pick}")
+    else:
+        try:
+            files = report_history(account_id, acc_name)
+        except ValueError as e:
+            st.warning(str(e))
+            return
+        if not files:
+            st.info("当前账号暂无历史报告。")
+            return
+        file = st.selectbox("最近 12 份历史报告", files, format_func=lambda f: f.name,
+                            index=None, key=f"rep_history_{account_id}")
+        if file not in files:
+            return
+    try:
+        st.download_button("下载 Word 月报", file.read_bytes(), file_name=file.name,
+                           mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                           key=f"rep_dl_{file.name}", on_click="ignore")
+    except OSError as e:
+        st.error(f"无法读取报告：{e}")

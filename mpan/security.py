@@ -11,9 +11,14 @@ import datetime as dt
 import hashlib
 import hmac
 import json
+import os
 import secrets
+import stat
+import tempfile
 import time
 from typing import Dict, List, Optional, Tuple
+
+from .config import _root
 
 PBKDF2_ITERATIONS = 200_000
 _OLD_SALT_SHA256 = 1  # v0.4 遗留格式：salt$sha256hex
@@ -100,7 +105,7 @@ class LoginRateLimiter:
 # ---------------------------------------------------------------- 信任设备令牌（v0.5.3）
 # 验证后的免验证期：第 1 次 30 分钟；同一天第 3 次 → 3 天；5 天内第 5 次 → 30 天。
 # 一天不活跃（最近访问超过 INACTIVE_GAP）令牌即失效，且验证计数重新开始。
-# 令牌 = base64url(JSON payload) + "." + HMAC-SHA256（密钥从 totp_secret / 访问密码派生，无需额外配置），
+# 令牌 = base64url(JSON payload) + "." + HMAC-SHA256（由服务端独立密钥签名），
 # 存在浏览器 localStorage（经隐藏组件读写），服务端每次校验签名与时效。
 
 TRUST_DURATIONS = {0: dt.timedelta(minutes=30), 1: dt.timedelta(days=3), 2: dt.timedelta(days=30)}
@@ -110,10 +115,34 @@ TRUST_TOUCH_EVERY = dt.timedelta(minutes=10)   # 活跃续期（更新 last）�
 TRUST_HIST_MAX = 20
 
 
+def _server_key(name: str) -> bytes:
+    path = _root() / "data" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        # Publish a complete 0600 file without replacing a concurrent creator's key.
+        with tempfile.NamedTemporaryFile(dir=path.parent) as tmp:
+            tmp.write(secrets.token_bytes(32))
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            try:
+                os.link(tmp.name, path)
+            except FileExistsError:
+                pass
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src:
+        mode = os.fstat(src.fileno()).st_mode
+        if not stat.S_ISREG(mode) or mode & 0o077:
+            raise ValueError(f"{name}: expected a private regular file (0600)")
+        key = src.read(33)
+    if len(key) != 32:
+        raise ValueError(f"{name}: invalid signing key")
+    return key
+
+
 def trust_key(conf: dict) -> bytes:
     auth = conf.get("auth") or {}
-    base = str(auth.get("totp_secret") or auth.get("password") or auth.get("password_hash") or "")
-    return hashlib.sha256(f"mpan-trust-v1|{base}".encode()).digest()
+    # Keep credential changes revoking trust without making credentials signing keys.
+    context = json.dumps([auth.get("totp_secret"), auth.get("password")]).encode()
+    return hmac.digest(_server_key("trust.key"), context, "sha256")
 
 
 def _iso(t: dt.datetime) -> str:
@@ -128,26 +157,28 @@ def _parse(s: str) -> Optional[dt.datetime]:
 
 
 class TrustTokens:
-    def __init__(self, key: bytes):
+    def __init__(self, key: bytes, admin_key: bytes):
         self.key = key
+        self.admin_key = admin_key
 
     @classmethod
     def from_conf(cls, conf: dict) -> TrustTokens:
-        return cls(trust_key(conf))
+        return cls(trust_key(conf), _server_key("admin.key"))
 
     # -- 编解码 --
-    def _sign(self, body: str) -> str:
-        return hmac.new(self.key, body.encode(), hashlib.sha256).hexdigest()[:32]
+    @staticmethod
+    def _sign(body: str, key: bytes) -> str:
+        return hmac.new(key, body.encode(), hashlib.sha256).hexdigest()[:32]
 
-    def _pack(self, payload: dict) -> str:
+    def _pack(self, payload: dict, key: bytes) -> str:
         body = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode().rstrip("=")
-        return f"{body}.{self._sign(body)}"
+        return f"{body}.{self._sign(body, key)}"
 
-    def _unpack(self, token: Optional[str]) -> Optional[dict]:
-        if not token or "." not in token:
+    def _unpack(self, token: Optional[str], key: bytes) -> Optional[dict]:
+        if not isinstance(token, str) or not token.isascii() or "." not in token:
             return None
         body, sig = token.split(".", 1)
-        if not hmac.compare_digest(sig, self._sign(body)):
+        if not hmac.compare_digest(sig, self._sign(body, key)):
             return None
         try:
             return json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
@@ -178,10 +209,10 @@ class TrustTokens:
         eff.append(_iso(now))
         lvl = self.level(eff, now)
         return self._pack({"k": "trust", "iat": _iso(now), "last": _iso(now), "lvl": lvl,
-                           "hist": eff[-TRUST_HIST_MAX:]})
+                           "hist": eff[-TRUST_HIST_MAX:]}, self.key)
 
     def verify_trust(self, token: Optional[str], now: dt.datetime) -> Optional[dict]:
-        p = self._unpack(token)
+        p = self._unpack(token, self.key)
         if not p or p.get("k") != "trust":
             return None
         iat, last = _parse(str(p.get("iat", ""))), _parse(str(p.get("last", "")))
@@ -195,7 +226,7 @@ class TrustTokens:
 
     def chain_history(self, token: Optional[str], now: dt.datetime) -> List[str]:
         """重新验证时延续计数：上次令牌因不活跃失效则清零，仅因到期失效则延续。"""
-        p = self._unpack(token)
+        p = self._unpack(token, self.key)
         if not p or p.get("k") != "trust":
             return []
         last = _parse(str(p.get("last", "")))
@@ -209,19 +240,27 @@ class TrustTokens:
         if not p:
             return None
         p["last"] = _iso(now)
-        return self._pack(p)
+        return self._pack(p, self.key)
 
     def trust_level(self, token: Optional[str], now: dt.datetime) -> Optional[int]:
         p = self.verify_trust(token, now)
         return int(p["lvl"]) if p else None
 
     # -- 管理员（固定 1 天） --
-    def mint_admin(self, now: dt.datetime) -> str:
-        return self._pack({"k": "admin", "iat": _iso(now)})
+    def _admin_signing_key(self, password_hash: str) -> bytes:
+        return hmac.digest(self.admin_key, b"admin-v2\0" + password_hash.encode(), "sha256")
 
-    def verify_admin(self, token: Optional[str], now: dt.datetime) -> bool:
-        p = self._unpack(token)
-        if not p or p.get("k") != "admin":
+    def mint_admin(self, now: dt.datetime, password_hash: str, *, session_only=False) -> str:
+        if not password_hash:
+            raise ValueError("admin credential required")
+        kind = "admin-session" if session_only else "admin"
+        return self._pack({"k": kind, "iat": _iso(now)}, self._admin_signing_key(password_hash))
+
+    def verify_admin(self, token: Optional[str], now: dt.datetime, password_hash: str, *, session_only=False) -> bool:
+        if not password_hash:
+            return False
+        p = self._unpack(token, self._admin_signing_key(password_hash))
+        if not p or p.get("k") != ("admin-session" if session_only else "admin"):
             return False
         iat = _parse(str(p.get("iat", "")))
-        return bool(iat) and now >= iat and now - iat <= ADMIN_TRUST_DURATION
+        return bool(iat) and now >= iat and (session_only or now - iat <= ADMIN_TRUST_DURATION)

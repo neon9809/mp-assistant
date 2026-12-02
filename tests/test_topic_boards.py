@@ -63,6 +63,28 @@ def test_list_boards_counts(account, board):
     assert topic_board_article_ids(board.id) == [a.id for a in arts][::-1]  # 按发表日倒序
 
 
+def test_member_account_boundary(account, board):
+    from mpan.db import (
+        TopicBoardItem,
+        add_topic_items,
+        ensure_account,
+        list_topic_boards,
+        session,
+        topic_board_article_ids,
+        topic_board_members,
+    )
+    own = _mk_articles(account, 1)[0]
+    other = _mk_articles(ensure_account("其他号"), 1)[0]
+    assert add_topic_items(board.id, [own.id, own.id, other.id, 99999]) == 1
+    # 模拟旧库中已存在的错误关系，成员选择和计数应一致。
+    with session() as s:
+        s.add(TopicBoardItem(board_id=board.id, article_id=other.id))
+        s.commit()
+    assert topic_board_article_ids(board.id) == [own.id]
+    assert topic_board_members(board.id) == [(own.id, own.title, own.publish_date)]
+    assert list_topic_boards(account.id) == [(board.id, board.name, 1)]
+
+
 def test_delete_cascades_items(account, board):
     from mpan.db import add_topic_items, delete_topic_board, list_topic_boards, topic_board_article_ids
     arts = _mk_articles(account)

@@ -5,6 +5,10 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
+import os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 
@@ -156,17 +160,56 @@ def test_tampered_or_foreign_token_rejected():
 
 def test_admin_token_one_day():
     t = tk()
-    tok = t.mint_admin(T0)
-    assert t.verify_admin(tok, T0 + dt.timedelta(hours=23))
-    assert not t.verify_admin(tok, T0 + dt.timedelta(hours=25))
-    assert not t.verify_admin(t.mint_trust([], T0), T0), "信任令牌不能当管理员令牌"
-    assert t.verify_trust(t.mint_admin(T0), T0) is None
+    stored = "test-password-hash"
+    tok = t.mint_admin(T0, stored)
+    assert t.verify_admin(tok, T0 + dt.timedelta(hours=23), stored)
+    assert not t.verify_admin(tok, T0 + dt.timedelta(hours=25), stored)
+    assert not t.verify_admin(t.mint_trust([], T0), T0, stored), "信任令牌不能当管理员令牌"
+    assert t.verify_trust(tok, T0) is None
+    session_token = t.mint_admin(T0, stored, session_only=True)
+    assert not t.verify_admin(session_token, T0, stored)
+    assert not t.verify_admin(tok, T0, stored, session_only=True)
 
 
 def test_key_derivation():
     assert trust_key(CONF) == trust_key({"auth": {"totp_secret": SECRET}})
     assert trust_key(CONF) != trust_key({"auth": {"totp_secret": "x"}})
     assert INACTIVE_GAP == dt.timedelta(hours=36)
+
+
+def test_server_keys_persist_and_rotate_independently():
+    conf = {"auth": {"password": "shared"}}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        signers = list(pool.map(TrustTokens.from_conf, [conf] * 8))
+    t = signers[0]
+    stored = "test-password-hash"
+    trust, admin = t.mint_trust([], T0), t.mint_admin(T0, stored)
+    legacy = hashlib.sha256(b"mpan-trust-v1|shared").digest()
+    assert t.key != t.admin_key and legacy not in (t.key, t.admin_key)
+    for signer in signers:
+        assert signer.verify_trust(trust, T0) and signer.verify_admin(admin, T0, stored)
+
+    data = Path(os.environ["MPAN_ROOT"]) / "data"
+    for name in ("trust.key", "admin.key"):
+        assert (data / name).stat().st_mode & 0o777 == 0o600
+    (data / "admin.key").unlink()
+    rotated = TrustTokens.from_conf(conf)
+    assert not rotated.verify_admin(admin, T0, stored)
+    assert rotated.verify_trust(trust, T0)
+    new_admin = rotated.mint_admin(T0, stored)
+    (data / "trust.key").unlink()
+    rotated = TrustTokens.from_conf(conf)
+    assert rotated.verify_admin(new_admin, T0, stored)
+    assert not rotated.verify_trust(trust, T0)
+
+
+def test_damaged_key_fails_closed():
+    tk()
+    path = Path(os.environ["MPAN_ROOT"]) / "data" / "admin.key"
+    path.write_bytes(b"")
+    with pytest.raises(ValueError, match="invalid signing key"):
+        tk()
+    assert path.read_bytes() == b""
 
 
 @pytest.mark.parametrize("lvl,days", [(0, 0), (1, 3), (2, 30)])

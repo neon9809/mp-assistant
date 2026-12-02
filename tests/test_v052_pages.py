@@ -23,7 +23,7 @@ from admin_ui import (  # noqa: E402
     verify_totp,
 )
 
-SECRET = "JBSWY3DPEHPK3PXP"  # pyotp 文档示例密钥
+SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"  # 160-bit RFC test vector
 
 
 def test_protected_pages_default_is_all():
@@ -78,9 +78,56 @@ def test_verify_totp():
     code = pyotp.TOTP(SECRET).now()
     assert verify_totp(SECRET, code)
     assert verify_totp(SECRET, f" {code} ")
-    assert not verify_totp(SECRET, "000000" if code != "000000" else "111111")
+    now = dt.datetime.now()
+    nearby = {pyotp.TOTP(SECRET).at(now + dt.timedelta(seconds=30 * i)) for i in range(-2, 3)}
+    wrong = next(f"{i:06}" for i in range(6) if f"{i:06}" not in nearby)
+    assert not verify_totp(SECRET, wrong)
     assert not verify_totp(SECRET, "") and not verify_totp(SECRET, "abc")
     assert not verify_totp("not-a-secret", code)
+
+
+def test_totp_fallback_submits_complete_code(monkeypatch):
+    import admin_ui
+    import streamlit.components.v1 as components
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("component unavailable")
+
+    monkeypatch.setattr(components, "declare_component", unavailable)
+    for value, expected in [("", None), ("123", None), ("12345x", None), ("012345", "012345")]:
+        monkeypatch.setattr(admin_ui.st, "text_input", lambda *a, result=value, **kw: result)
+        assert admin_ui._totp_component("test", "验证码") == expected
+
+
+def test_fresh_admin_requires_local_cli(monkeypatch):
+    import admin_ui
+    from streamlit.testing.v1 import AppTest
+
+    from mpan import ingest
+    from mpan.config import load_settings
+
+    def panel():
+        from admin_ui import render_admin_dialog
+
+        from mpan.config import load_config
+
+        render_admin_dialog("", load_config())
+
+    at = AppTest.from_function(panel).run()
+    assert not at.exception and not at.text_input and not at.button
+    assert "admin-passwd" in at.code[0].value
+    assert not load_settings().get("admin")
+
+    monkeypatch.setattr(sys, "argv", ["ingest", "admin-passwd"])
+    monkeypatch.setattr("getpass.getpass", lambda _: "local-admin-password")
+    ingest.main()
+    at.run()
+    assert not at.exception and at.button(key="__admin_go__")
+    conf = {"auth": {"password": "shared"}, "admin": load_settings()["admin"]}
+    assert admin_ui._verify_password_input(conf, "shared")
+    assert not admin_ui._verify_password_input(conf, "local-admin-password")
+    assert not admin_ui.admin_verify("shared")
+    assert admin_ui.admin_verify("local-admin-password")
 
 
 def test_save_protected_pages_writes_settings_in_page_order():
@@ -116,10 +163,8 @@ def _run_app(monkeypatch):
     return at
 
 
-def test_admin_panel_renders_protected_pages_section(monkeypatch):
-    """管理面板「安全」页渲染出受保护页面设置（默认全选）；保存落盘见上面的单元测试。
-    注：Streamlit 1.50 AppTest 对 segmented_control 的 widget 状态序列化有 bug，不能二次 run()，
-    所以这里只跑一次并预设会话状态。"""
+def test_admin_panel_renders_protected_pages_section(monkeypatch, unlock_admin):
+    """真实解锁后，管理面板「安全」页显示默认全选的受保护页面。"""
     run_sync(_account(), make_client(), start=PUB_START, end=PUB_START + dt.timedelta(days=6))
     from mpan.db import reset_engine
     reset_engine()
@@ -128,9 +173,10 @@ def test_admin_panel_renders_protected_pages_section(monkeypatch):
     at = AppTest.from_file(str(PROJECT_ROOT / "app" / "app.py"), default_timeout=120)
     at.session_state["__trust_raw__"] = "{}"   # AppTest 不执行组件：视为浏览器已回报无令牌
     at.session_state["show_admin"] = True
-    at.session_state["__admin__"] = True
-    at.run()
+    unlock_admin(at.run())
+    at.radio(key="admin_task").set_value("安全").run()
     assert not at.exception, at.exception
+    assert at.radio(key="admin_task").value == "安全"
     assert any("需要验证的页面" in (h.value or "") for h in at.subheader), [h.value for h in at.subheader]
     ms = at.multiselect(key="totp_pages_ms")
     assert list(ms.value) == PAGES_ALL, "默认全部受保护"

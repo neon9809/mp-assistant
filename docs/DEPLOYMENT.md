@@ -1,22 +1,21 @@
 # 部署文档
 
-适用版本：v0.5.6+ · 三种方式：Docker Compose（推荐）/ GHCR 镜像 / 源码部署
+适用版本：v0.1.8 · 三种方式：Docker Compose（推荐）/ GHCR 镜像 / 源码部署
 
 ## 1. 环境要求
 
 | 方式 | 要求 |
 |---|---|
-| Docker Compose | Docker 24+（compose v2）， amd64 或 arm64 |
+| Docker Compose | Docker 24+，Compose v2.24.4+，amd64 或 arm64 |
 | 源码部署 | Python 3.9+，pip；无其他系统依赖（jieba/plotly 等纯 pip 安装） |
 | 真实数据 | 已认证公众号 + 管理员配合开通开发者中心（Mock 模式不需要） |
 
 ## 2. Docker Compose 部署（推荐）
 
 ```bash
-mkdir mp-assistant && cd mp-assistant
+git clone https://github.com/neon9809/mp-assistant.git && cd mp-assistant
 mkdir -p data config
-# 拉取编排文件（或从仓库复制 docker-compose.yml / config.example.toml）
-cp config.example.toml config.toml
+# 可选：如需文件配置，首次部署时复制 config.example.toml 到 config/config.toml
 docker compose up -d          # migrate（一次性迁移）→ app(8501) + worker
 docker compose logs migrate   # 看迁移输出；可重复执行
 curl http://localhost:8501/_stcore/health   # 200 即就绪
@@ -32,11 +31,18 @@ curl http://localhost:8501/_stcore/health   # 200 即就绪
 
 数据都在宿主机 `./data`（SQLite 库、审计日志、备份、词表），升级镜像不丢数据。
 
-镜像多架构（`linux/amd64` + `linux/arm64`）：
+**默认：构建当前源码。** `docker compose up -d` 由 `migrate` 使用 `pull_policy: build` 从当前工作树构建 `localhost/mp-assistant:local`。`app`、`worker` 只使用本地镜像，不会回退到远端应用镜像。Dockerfile 的基础镜像和安装依赖仍可能需要联网。
+
+**可选：只使用 GHCR 发布镜像。** 在同一目录放置 `docker-compose.yml` 和 `docker-compose.ghcr.yml`，不需要源码。将以下两个变量持久化到该部署目录的 `.env`，或在每个运维终端设置；后续备份、恢复和升级都要沿用同一选择：
 
 ```bash
-docker pull ghcr.io/<OWNER>/mp-assistant:latest
+export COMPOSE_FILE=docker-compose.yml:docker-compose.ghcr.yml
+export MPAN_IMAGE_SHA256='替换为已验证的多架构镜像摘要的64位十六进制值'
+docker compose config --images       # 应只显示同一个 ghcr.io/...@sha256:... 镜像
+docker compose pull && docker compose up -d --no-build
 ```
+
+`.env` 中直接写 `变量名=值`。覆盖文件移除构建配置，三个服务使用同一个摘要；不提供摘要会报错，不会使用 `latest`。两种模式共用数据卷和端口配置，默认仅绑定 `127.0.0.1:8501`。
 
 ## 3. 源码部署
 
@@ -44,9 +50,9 @@ docker pull ghcr.io/<OWNER>/mp-assistant:latest
 git clone https://github.com/<OWNER>/mp-assistant.git && cd mp-assistant
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
-cp config.example.toml config.toml
-python scripts/migrate.py                 # 幂等迁移（可重复执行）
-.venv/bin/streamlit run app/app.py        # 看板
+# 可选：如需文件配置，首次部署时复制 config.example.toml 到 config.toml
+.venv/bin/python scripts/migrate.py       # 幂等迁移（可重复执行）
+.venv/bin/streamlit run app/app.py --server.address 127.0.0.1
 .venv/bin/python -m mpan.worker           # 常驻 worker（推荐）
 ```
 
@@ -62,7 +68,7 @@ python scripts/migrate.py                 # 幂等迁移（可重复执行）
 ```toml
 [auth]
 # 推荐用 TOTP（管理员面板或下面命令生成）；totp_secret 留空且不设 password 时看板免登录（仅本机调试）
-# totp_secret = "JBSWY3DPEHPK3PXP"      # base32；配合验证器 App
+# totp_secret = ""                       # 使用下文命令独立生成，不要复用示例密钥
 # password = ""                          # 静态密码兜底（默认留空禁用）
 debug_noauth = false                     # 生产必须 false
 totp_pages = ["总览", "榜单", "关键词", "选题助手", "专题榜单", "系统状态", "管理"]
@@ -89,7 +95,7 @@ api_key = ""             # 建议只在管理面板保存
 
 配置优先级：管理面板（settings.json，热生效）> config.toml。**config.toml 完全可选**：
 不提供时全部走面板配置（首次进入按引导新增账号，可选模拟数据）；手动配置放 `config/config.toml`
-（compose 已挂载 `./config:/app/config:ro`，也兼容项目根 `config.toml`）。
+（Compose 只挂载 `./config:/app/config:ro`；源码部署也可使用项目根 `config.toml`）。
 AppSecret / TOTP / LLM Key 都建议只在管理面板保存（原子落盘 0600，不进 git）。
 
 ## 5. 接入真实数据
@@ -104,15 +110,22 @@ AppSecret / TOTP / LLM Key 都建议只在管理面板保存（原子落盘 0600
 
 ## 6. 安全初始化（公网暴露前必读）
 
-推荐全程网页操作（无需改配置、无需重启容器）：
+新实例由部署者在可信交互终端初始化，不能在网页上认领管理员。先保持外部入口关闭，在部署主机的项目根目录按部署方式任选一条命令：
 
-1. 打开看板（首次未配置认证时可直接进入）→ 管理 → 安全 → **设置管理员密码**（≥8 位）；
+```bash
+docker compose exec app python -m mpan.ingest admin-passwd  # Compose，app 已就绪
+.venv/bin/python -m mpan.ingest admin-passwd                # 源码，使用与服务相同的数据目录
+```
+
+按提示输入两次相同的独立管理员密码（至少 8 位）。在 CI 或其他非 TTY 环境请改用可信交互终端，不要使用 `exec -T`、命令行参数或管道传密码。已有管理员无需执行此命令，重复运行会重设密码。
+
+1. 从本机或 SSH 隧道打开看板，刷新后用管理员密码解锁；无账号时先在「公众号凭据」新增账号；
 2. 管理 → 安全 → **TOTP 动态验证码** → 「生成绑定密钥」→ 验证器 App
    （Google Authenticator / 1Password 等）扫码或手动录入 → 输入 App 当前 6 位动态码
    确认 → **立即生效**（写入 settings.json，登录门随即开启）；
 3. 受保护页面保持默认（全部页面受保护）；换手机先「解除绑定」再重新绑定。
 
-命令行备用方式：
+看板 TOTP 的文件配置方式（与管理员密码独立）：
 
 ```bash
 python -c "import pyotp; print(pyotp.random_base32())"   # 生成密钥
@@ -135,30 +148,56 @@ dash.example.com {
 ## 7. 备份与恢复
 
 ```bash
-python scripts/backup_db.py            # SQLite backup API → gzip → 恢复校验 → 保留 14 天
-python scripts/backup_db.py 30         # 自定义保留天数
-ls data/backups/                       # mpan-YYYYmmdd-HHMMSS.db.gz
-
-# 恢复：停 app/worker → 解压替换 → 起服务
-docker compose stop app worker
-gunzip -c data/backups/mpan-XXXX.db.gz > data/mpan.db
-docker compose start app worker
+.venv/bin/python scripts/backup_db.py 30
+# 或在运行中的 Compose 实例上备份（默认保留 14 天）
+docker compose exec -T app python scripts/backup_db.py
 ```
+
+脚本仅备份 SQLite，不含 `settings.json` 或配置文件。它使用在线一致快照，比对关键表行数并校验完整性，通过后才发布压缩包。备份目录为 `0700`，新包为 `0600`；升级后检查历史备份和异地副本权限。临时目录至少预留两份未压缩快照的空间。
+
+恢复前暂停定时任务，停止所有访问此库的进程（包括其他容器），确认没有迁移进行中。数据库配置须指向可信目录中的实际文件；文件或任一级父目录为符号链接时会拒绝恢复，包括悬空链接。目标卷另留一份解压库和一份原库副本的空间。用备份命令实际打印的文件名替换示例值：
+
+```bash
+archive=/app/data/backups/实际文件名.db.gz
+docker compose stop app worker &&
+  docker compose run --rm --no-deps --entrypoint python app scripts/backup_db.py --restore "$archive" &&
+  docker compose run --rm --no-deps --entrypoint python migrate scripts/migrate.py &&
+  docker compose start app worker
+```
+
+源码部署停库后运行：
+
+```bash
+.venv/bin/python scripts/backup_db.py --restore data/backups/实际文件名.db.gz &&
+  .venv/bin/python scripts/migrate.py
+```
+
+仅在恢复和迁移都成功后重启服务。两种方式都在目标库同一文件系统解压，验证 `integrity_check` 和关键表可读后，保留 `mpan.db.pre-restore-*` 原库副本，再原子替换。缺包、解压或校验失败不会覆盖现库；保持停服，换一个已知良好的备份重试。若提示存在 `-wal`、`-shm` 或 `-journal`，不要直接删除：确认客户端全部退出，让 SQLite 正常完成恢复和关闭，再重试。核对恢复数据后，按保留策略单独清理原库副本。
 
 ## 8. 升级
 
+从旧版升级前先阅读[认证安全升级](SECURITY_UPGRADE.md)：保留原数据卷，旧看板和管理员令牌失效，已有管理员密码保留。确认看板门禁和管理员解锁分别生效后再恢复外部入口。
+
+镜像工作流在 Python 3.12 上用镜像同一份 `requirements.txt` 运行完整 pytest；失败不构建、不推送。PR 和手动触发只验证；`main` 推送更新 `main`、`sha-*`，不更新 `latest`；稳定版本标签（如 `v1.2.3`）发布 `1.2.3`、`1.2`、`latest` 和 `sha-*`。预发布版本不推进 `latest`。升级前记录当前源码版本或 GHCR 摘要，并保留升级前的备份。
+
 ```bash
-# Docker
-docker compose pull && docker compose up -d     # migrate 服务会自动跑迁移
+# 两种 Compose 模式：备份并停服，确认成功后再升级
+docker compose exec -T app python scripts/backup_db.py &&
+  docker compose stop app worker
+
+# 二选一：本地构建模式，切换到已验证的源码后
+docker compose up -d
+# 或 GHCR 模式：保留第 2 节的 COMPOSE_FILE，更新 MPAN_IMAGE_SHA256 后
+docker compose pull && docker compose up -d --no-build
 
 # 源码
 git pull && .venv/bin/pip install -r requirements.txt
-python scripts/migrate.py                       # 幂等；升级前先 backup_db.py
+.venv/bin/python scripts/migrate.py             # 幂等；升级前先备份、停写
 # 注意：常驻 worker 需重启才会加载新代码
 ```
 
 迁移机制：Alembic 正式升级路径；应用启动时的加列式自动迁移作为安全网（不删不改），
-之后 `alembic stamp head` 对齐基线。**升级前必须备份。**
+专题榜单及成员关系由正式修订创建；已由 `init_db()` 建好这两张表的实例升级时保留原数据。不要手动 `stamp head` 跳过迁移。迁移失败保持停服；需要回退时同时切回旧镜像摘要并按第 7 节恢复升级前快照，再用旧版本迁移和启动。
 
 ## 9. 故障排查
 

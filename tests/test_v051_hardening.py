@@ -6,8 +6,10 @@ import os
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
+from alembic.script import ScriptDirectory
 from conftest import PROJECT_ROOT
 
 
@@ -119,17 +121,16 @@ def test_migrate_script_handles_fresh_and_legacy_db(tmp_path):
     (root / "config.toml").write_text('[app]\ndb_url="unused"\n[[accounts]]\nname="T"\nappid=""\n'
                                       'secret=""\nmock=true\n', encoding="utf-8")
     env = dict(os.environ, MPAN_ROOT=str(root), MPAN_DB_URL=f"sqlite:///{root}/data/mpan.db")
+    head = ScriptDirectory(str(PROJECT_ROOT / "alembic")).get_current_head()
 
     def migrate():
         r = subprocess.run([sys.executable, str(PROJECT_ROOT / "scripts/migrate.py")],
                            env=env, cwd=str(PROJECT_ROOT), capture_output=True, text=True, timeout=120)
         assert r.returncode == 0, r.stdout + r.stderr
-        con = sqlite3.connect(str(root / "data/mpan.db"))
-        ver = con.execute("select version_num from alembic_version").fetchone()[0]
-        con.close()
-        return ver
+        with closing(sqlite3.connect(root / "data/mpan.db")) as con:
+            assert con.execute("SELECT version_num FROM alembic_version").fetchall() == [(head,)]
 
-    assert migrate() == "a7c1f3d9b2e0"
+    migrate()
     # 回到 v0.5 形态：删库，手工建旧 schema 并塞一行
     (root / "data/mpan.db").unlink()
     con = sqlite3.connect(str(root / "data/mpan.db"))
@@ -140,13 +141,13 @@ def test_migrate_script_handles_fresh_and_legacy_db(tmp_path):
     """)
     con.commit()
     con.close()
-    assert migrate() == "a7c1f3d9b2e0"
+    migrate()
     con = sqlite3.connect(str(root / "data/mpan.db"))
     cols = {r[1] for r in con.execute("pragma table_info(articles)")}
     assert {"next_retry_at", "fetch_dead"} <= cols
     assert con.execute("select count(*) from articles").fetchone()[0] == 1
     con.close()
-    assert migrate() == "a7c1f3d9b2e0", "重复执行幂等"
+    migrate()  # 重复执行仍应到达同一个 head
 
 
 def test_backup_script_verifies_restore(tmp_path):

@@ -27,29 +27,34 @@ from .constants import (
     SCENES,
     STAT_WINDOW_DAYS,
 )
-from .db import Article, ArticleStat
+from .db import Article, ArticleStat, TopicBoard, TopicBoardItem
 from .nlp import aggregate_keywords, keyword_input
 
 # 渠道大类映射见 mpan/constants.py（P2-4 收敛）
 
 
 # ---------------------------------------------------------------- 基础查询
-def latest_stats(s: Session, account_id: int, start: dt.date, end: dt.date) -> List[Tuple[Article, ArticleStat]]:
-    """内容队列口径：期内发表的文章 × 每篇最新一条累计快照。"""
-    mx = (s.query(ArticleStat.article_id, func.max(ArticleStat.stat_date).label("maxd"))
+def latest_stats_query(s: Session, account_id: int, start: dt.date, end: dt.date,
+                       *, board_id: Optional[int] = None):
+    """先限定发表队列，再取各篇最新快照；调用方可按需裁剪投影。"""
+    cohort = (s.query(ArticleStat.article_id, func.max(ArticleStat.stat_date).label("maxd"))
           .join(Article, Article.id == ArticleStat.article_id)
           .filter(Article.account_id == account_id,
-                  Article.publish_date >= start, Article.publish_date <= end)
-          .group_by(ArticleStat.article_id)
-          .subquery())
-    rows = (s.query(Article, ArticleStat)
+                  Article.publish_date >= start, Article.publish_date <= end))
+    if board_id is not None:
+        cohort = (cohort.join(TopicBoardItem, TopicBoardItem.article_id == Article.id)
+                  .join(TopicBoard, TopicBoard.id == TopicBoardItem.board_id)
+                  .filter(TopicBoard.id == board_id, TopicBoard.account_id == account_id))
+    mx = cohort.group_by(ArticleStat.article_id).subquery()
+    return (s.query(Article, ArticleStat)
             .join(ArticleStat, ArticleStat.article_id == Article.id)
             .join(mx, and_(mx.c.article_id == ArticleStat.article_id,
-                           mx.c.maxd == ArticleStat.stat_date))
-            .filter(Article.account_id == account_id,
-                    Article.publish_date >= start, Article.publish_date <= end)
-            .all())
-    return rows
+                           mx.c.maxd == ArticleStat.stat_date)))
+
+
+def latest_stats(s: Session, account_id: int, start: dt.date, end: dt.date) -> List[Tuple[Article, ArticleStat]]:
+    """内容队列口径：期内发表的文章 × 每篇最新一条累计快照。"""
+    return latest_stats_query(s, account_id, start, end).all()
 
 
 def maturity_of(publish_date: dt.date, as_of: dt.date) -> str:
@@ -350,13 +355,13 @@ def growth_board(s: Session, account_id: int, days: int = 1, top_n: int = 10,
     if latest is None:
         return pd.DataFrame()
     since = latest - dt.timedelta(days=days + 35)
-    rows = (s.query(ArticleStat.article_id, ArticleStat.stat_date, ArticleStat.read_user,
+    query = (s.query(ArticleStat.article_id, ArticleStat.stat_date, ArticleStat.read_user,
                     Article.title, Article.publish_date)
             .join(Article, Article.id == ArticleStat.article_id)
-            .filter(Article.account_id == account_id, ArticleStat.stat_date >= since)
-            .order_by(ArticleStat.article_id, ArticleStat.stat_date).all())
-    if only_article_ids:
-        rows = [r for r in rows if r[0] in set(only_article_ids)]
+            .filter(Article.account_id == account_id, ArticleStat.stat_date >= since))
+    if only_article_ids is not None:
+        query = query.filter(ArticleStat.article_id.in_(only_article_ids))
+    rows = query.order_by(ArticleStat.article_id, ArticleStat.stat_date).all()
     series = {}
     for aid, sd, ru, title, pub in rows:
         series.setdefault(aid, {"title": title, "pub": pub, "pts": []})["pts"].append((sd, int(ru)))
@@ -461,7 +466,7 @@ def _series_by_article(s: Session, account_id: int, since: dt.date,
          .join(Article, Article.id == ArticleStat.article_id)
          .filter(Article.account_id == account_id,
                  Article.publish_date >= since))
-    if only_article_ids:
+    if only_article_ids is not None:
         q = q.filter(ArticleStat.article_id.in_(only_article_ids))
     rows = q.order_by(ArticleStat.article_id, ArticleStat.stat_date).all()
     series: Dict[int, List] = {}

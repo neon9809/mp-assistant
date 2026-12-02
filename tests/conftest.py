@@ -38,6 +38,26 @@ def _tmp_env(tmp_path, monkeypatch):
 
 
 @pytest.fixture()
+def unlock_admin():
+    """在临时项目配置管理员密码，经真实 UI 解锁，不注入会话凭证。"""
+    from mpan.ingest import set_admin_password
+
+    password = "test-admin-password"
+    set_admin_password(password)
+
+    def unlock(at):
+        assert not at.exception, at.exception
+        assert not any(r.key == "admin_task" for r in at.radio)
+        at.text_input(key="__admin_pw__").set_value(password)
+        at.button(key="__admin_go__").click().run()
+        assert not at.exception, at.exception
+        assert at.radio(key="admin_task")
+        return at
+
+    return unlock
+
+
+@pytest.fixture()
 def account():
     from mpan.db import ensure_account
     return ensure_account("测试号", mock=True)

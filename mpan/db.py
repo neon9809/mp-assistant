@@ -261,22 +261,24 @@ def delete_topic_board(board_id: int) -> int:
 
 
 def add_topic_items(board_id: int, article_ids: List[int]) -> int:
-    """把文章加入专题（已存在的自动跳过）。返回实际新增数。"""
+    """仅加入榜单所属账号的文章；重复、无效或跨账号 ID 不计入新增数。"""
     if not article_ids:
         return 0
     init_db()
     s = session()
     try:
+        board = s.get(TopicBoard, board_id)
+        if board is None:
+            return 0
+        valid = {aid for (aid,) in s.query(Article.id)
+                 .filter(Article.account_id == board.account_id, Article.id.in_(article_ids))}
         have = {r[0] for r in s.query(TopicBoardItem.article_id)
                 .filter_by(board_id=board_id)
                 .filter(TopicBoardItem.article_id.in_(article_ids)).all()}
-        added = 0
-        for aid in article_ids:
-            if aid not in have:
-                s.add(TopicBoardItem(board_id=board_id, article_id=aid))
-                added += 1
+        added = valid - have
+        s.add_all(TopicBoardItem(board_id=board_id, article_id=aid) for aid in added)
         s.commit()
-        return added
+        return len(added)
     finally:
         s.close()
 
@@ -304,11 +306,19 @@ def list_topic_boards(account_id: int) -> List[Tuple[int, str, int]]:
                   .order_by(TopicBoard.id).all())
         out = []
         for b in boards:
-            n = s.query(TopicBoardItem).filter_by(board_id=b.id).count()
+            n = _topic_members(s, b.id).count()
             out.append((b.id, b.name, n))
         return out
     finally:
         s.close()
+
+
+def _topic_members(s, board_id: int):
+    # 旧库可能已有跨账号关系，读取和计数也必须按榜单所属账号过滤。
+    return (s.query(Article)
+            .join(TopicBoardItem, TopicBoardItem.article_id == Article.id)
+            .join(TopicBoard, TopicBoard.id == TopicBoardItem.board_id)
+            .filter(TopicBoard.id == board_id, Article.account_id == TopicBoard.account_id))
 
 
 def topic_board_article_ids(board_id: int) -> List[int]:
@@ -316,12 +326,18 @@ def topic_board_article_ids(board_id: int) -> List[int]:
     init_db()
     s = session()
     try:
-        return [r[0] for r in s.query(TopicBoardItem.article_id)
-                .filter_by(board_id=board_id)
-                .join(Article, Article.id == TopicBoardItem.article_id)
+        return [r[0] for r in _topic_members(s, board_id).with_entities(Article.id)
                 .order_by(Article.publish_date.desc()).all()]
     finally:
         s.close()
+
+
+def topic_board_members(board_id: int) -> List[Tuple[int, str, dt.date]]:
+    """成员选择器只需 ID、标题和日期，不加载文章正文。"""
+    init_db()
+    with session() as s:
+        return (_topic_members(s, board_id).with_entities(Article.id, Article.title, Article.publish_date)
+                .order_by(Article.publish_date.desc(), Article.id.desc()).all())
 
 
 def search_articles_by_title(account_id: int, keyword: str,

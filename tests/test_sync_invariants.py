@@ -181,6 +181,126 @@ def test_delayed_last_snapshot_keeps_shard_open(account):
 
 
 # ---------------------------------------------------------------- P1-2：水位只看当前区间
+@pytest.mark.parametrize("reverse", [False, True])
+def test_same_day_all_articles_must_finish(account, reverse):
+    from mpan.contracts import ArticleDetailItem, ArticleTotalRow
+    from mpan.db import SyncShard, session
+
+    client = make_client()
+    rows = [ArticleTotalRow(ref_date=PUB_START, msgid=key, detail_list=[
+        ArticleDetailItem(stat_date=HORIZON, is_delay=key == "a")]) for key in "ab"]
+    client.get_article_total_detail = lambda d: rows[::-1] if reverse else rows
+
+    def sync_and_check(delayed, complete, attempts):
+        run_sync(account, client, start=PUB_START, end=PUB_START, run_bodies=False)
+        with session() as s:
+            sh = s.query(SyncShard).one()
+            assert (sh.delayed, sh.complete, sh.attempts, sh.n_articles) == (
+                delayed, complete, attempts, len(rows))
+
+    sync_and_check(True, False, 1)
+    rows[0].detail_list[0].is_delay = False
+    rows.append(ArticleTotalRow(ref_date=PUB_START, msgid="c", detail_list=[]))
+    sync_and_check(False, False, 2)
+    rows[-1].detail_list.append(ArticleDetailItem(stat_date=HORIZON))
+    sync_and_check(False, True, 3)
+
+
+@pytest.mark.parametrize("initially_empty", [False, True])
+def test_completed_stats_only_day_gets_missing_followers(account, initially_empty):
+    from mpan.contracts import UserCumulateRow
+    from mpan.db import DailyAccount, SyncShard, session
+
+    later = PUB_START + dt.timedelta(days=40)
+    base = make_client(end=later, today=later + dt.timedelta(days=29))
+    client = CountingClient(base)
+    fan_calls = []
+
+    def summary(day):
+        fan_calls.append(("summary", day))
+        return [] if day == PUB_START else base.get_user_summary(day)
+
+    def cumulate(day):
+        fan_calls.append(("cumulate", day))
+        if day == PUB_START:
+            return [] if initially_empty else [UserCumulateRow(ref_date=day, cumulate_user=0)]
+        return base.get_user_cumulate(day)
+
+    client.get_user_summary = summary
+    client.get_user_cumulate = cumulate
+    run_sync(account, client, start=PUB_START, end=PUB_START, with_followers=False)
+    assert not fan_calls
+    with session() as s:
+        assert s.query(SyncShard).one().complete
+        assert not s.query(DailyAccount).count()
+    client.calls.clear()
+    run = run_sync(account, client, start=later, end=later)
+    assert run.status == "success" and run.api_calls == 5
+    assert client.calls == [later]
+    assert fan_calls == [(method, day) for day in (PUB_START, later)
+                         for method in ("summary", "cumulate")]
+    if initially_empty:
+        with session() as s:
+            assert s.query(DailyAccount).filter_by(ref_date=PUB_START).one_or_none() is None
+        initially_empty = False
+        fan_calls.clear()
+        retry = run_sync(account, client, start=later, end=later)
+        assert retry.api_calls == 2 and client.calls == [later]
+        assert fan_calls == [("summary", PUB_START), ("cumulate", PUB_START)]
+    with session() as s:
+        fan = s.query(DailyAccount).filter_by(ref_date=PUB_START).one()
+        assert (fan.new_user, fan.cancel_user, fan.cumulate_user) == (0, 0, 0)
+        assert s.query(SyncShard).filter_by(publish_date=PUB_START).one().attempts == 1
+    assert run_sync(account, client, start=later, end=later).api_calls == 0
+
+
+def test_follower_backfill_rotates_past_500_empty_days(account):
+    from mpan.contracts import UserCumulateRow
+    from mpan.db import DailyAccount, SyncShard, session
+    from mpan.ingest import FOLLOWER_BACKFILL_DAYS
+    from mpan.wechat_client import APIError
+
+    days = [PUB_START - dt.timedelta(days=i) for i in reversed(range(502))]
+    target, delayed = days[-2:]
+    with session() as s:
+        s.add_all(SyncShard(account_id=account.id, publish_date=d, complete=True) for d in days)
+        s.add(DailyAccount(account_id=account.id, ref_date=delayed, cumulate_user=5,
+                           is_delay=True, ingested_at=dt.datetime.now() - dt.timedelta(days=2)))
+        s.commit()
+
+    client = CountingClient(make_client())
+    summaries, totals = [], []
+    def summary(day):
+        summaries.append(day)
+        return []
+
+    def cumulate(day):
+        totals.append(day)
+        if day in (target, delayed):
+            return [UserCumulateRow(ref_date=day, cumulate_user=42)]
+        if day == days[0] and totals.count(day) > 1:
+            raise APIError("quota", errcode=45009)
+        return []
+
+    client.get_user_summary = summary
+    client.get_user_cumulate = cumulate
+    for _ in range((len(days) + FOLLOWER_BACKFILL_DAYS - 1) // FOLLOWER_BACKFILL_DAYS):
+        before = len(totals)
+        run = run_sync(account, client, start=delayed, end=delayed, run_bodies=False)
+        batch = totals[before:]
+        assert len(set(batch)) == len(batch) == FOLLOWER_BACKFILL_DAYS
+        assert run.api_calls == 2 * len(batch)
+        assert summaries == totals and not client.calls
+        if before + len(batch) <= len(days):
+            assert batch == days[before:before + len(batch)]
+    assert set(totals) == set(days)
+    assert totals.count(days[0]) == 2  # 已绕回开头，瞬时错误不增加本轮请求数
+    with session() as s:
+        rows = s.query(DailyAccount).all()
+        assert {(r.ref_date, r.cumulate_user, r.is_delay) for r in rows} == {
+            (target, 42, False), (delayed, 42, False)}
+
+
 def test_watermark_ignores_backfill_failure(account):
     from mpan.db import SyncState, session
     run_sync(account, make_client(today=dt.date(2026, 6, 5)), start=PUB_START, end=dt.date(2026, 6, 5))

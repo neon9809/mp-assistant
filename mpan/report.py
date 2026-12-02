@@ -13,6 +13,9 @@ from __future__ import annotations
 import argparse
 import calendar
 import datetime as dt
+import hashlib
+import json
+from pathlib import Path
 from typing import List, Tuple
 
 from docx import Document
@@ -28,8 +31,8 @@ from .analysis import (
     latest_stats,
     period_bounds_month,
 )
-from .config import ROOT, load_config
-from .db import Article, ArticleStat, ensure_account, session
+from .config import _root, load_config
+from .db import Account, Article, ArticleStat, ensure_account, session
 from .topics import ensure_nodes, nodes_in_range
 
 FONT_TITLE = "方正小标宋简体"
@@ -108,17 +111,52 @@ def _table(doc, headers: List[str], rows: List[List[str]]):
 
 
 # ---------------------------------------------------------------- 导出
-def export_monthly(year: int, month: int, out_dir: str = "data/reports") -> str:
+def _report_account(s, account_id: int, account_name: str | None) -> Account:
+    acc = s.get(Account, account_id)
+    if acc is None or (account_name is not None and acc.name != account_name):
+        raise ValueError("账号不存在或身份已变更，请刷新后重新选择账号")
+    return acc
+
+
+def _report_prefix(acc: Account) -> str:
+    identity = json.dumps([acc.name, acc.appid, acc.created_at.isoformat()], ensure_ascii=False)
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[-6:]  # 短指纹：账号内区分身份足够
+    return f"账号{acc.id}_{digest}_月报_"
+
+
+def report_history(account_id: int, account_name: str) -> list[Path]:
+    with session() as s:
+        prefix = _report_prefix(_report_account(s, account_id, account_name))
+    return sorted((p for p in (_root() / "data/reports").glob(prefix + "????-??.docx")
+                   if not p.is_symlink() and p.is_file()), reverse=True)[:12]
+
+
+def report_months(account_id: int, *, account_name: str | None = None) -> list[str]:
+    from sqlalchemy import func
+    month = func.strftime("%Y-%m", Article.publish_date)
+    with session() as s:
+        _report_account(s, account_id, account_name)
+        return [m for (m,) in s.query(month).filter_by(account_id=account_id)
+                .distinct().order_by(month) if m]
+
+
+def export_monthly(year: int, month: int, out_dir: str = "data/reports", *,
+                   account_id: int | None = None, account_name: str | None = None) -> str:
     ensure_nodes()
-    conf = load_config()
-    acc = ensure_account(conf["accounts"][0]["name"])
-    s = session()
-    try:
+    if account_id is None:  # 兼容未指定账号的旧 CLI 调用
+        accounts = load_config()["accounts"]
+        if not accounts:
+            raise ValueError("尚未配置公众号账号")
+        if account_name is None:
+            account_name = accounts[0]["name"]
+        elif account_name not in {a["name"] for a in accounts}:
+            raise ValueError("账号未配置")
+        account_id = ensure_account(account_name).id
+    with session() as s:
+        acc = _report_account(s, account_id, account_name)
+        prefix = _report_prefix(acc)
         start, end = period_bounds_month(year, month)
         rows = latest_stats(s, acc.id, start, end)
-    finally:
-        s.close()
-
 
     doc = Document()
     sec = doc.sections[0]
@@ -158,9 +196,9 @@ def export_monthly(year: int, month: int, out_dir: str = "data/reports") -> str:
     for node, w_start, _w_end in nodes_in_range(n0, n1):
         _para(doc, f"{node.name}（{w_start}起）：{node.note}。")
 
-    out = ROOT / out_dir
+    out = _root() / out_dir
     out.mkdir(parents=True, exist_ok=True)
-    path = out / f"月报_{year}-{month:02d}.docx"
+    path = out / f"{prefix}{year:04d}-{month:02d}.docx"
     doc.save(str(path))
     return str(path)
 
@@ -168,7 +206,9 @@ def export_monthly(year: int, month: int, out_dir: str = "data/reports") -> str:
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="导出月报")
     ap.add_argument("--month", required=True, help="YYYY-MM")
+    ap.add_argument("--account-id", type=int, help="公众号账号 ID（默认配置中的首个账号）")
+    ap.add_argument("--account-name", help="账号内部名；与 ID 同时指定时必须匹配")
     a = ap.parse_args()
     y, m = a.month.split("-")
-    path = export_monthly(int(y), int(m))
+    path = export_monthly(int(y), int(m), account_id=a.account_id, account_name=a.account_name)
     print(f"已导出：{path}")

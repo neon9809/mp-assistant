@@ -10,10 +10,10 @@ datacube 接口同步**逐篇阅读数据**与**文章正文**，提供看板、
 
 - **看板**：总览（阅读/粉丝趋势、渠道构成）、按年/学期/月切换，图表 Plotly 渲染
 - **榜单**：总榜 / 增量榜 / 完读率 / 订阅观众 / 朋友圈 / 算法推荐 / 好友转发 / 搜一搜
-- **专题榜单**：管理员自选文章集合成榜，子榜口径与榜单页一致（v0.5.6）
+- **专题榜单**：管理员自选文章集合成榜，子榜口径与榜单页一致
 - **关键词**：jieba 词性 + 领域词表 + 短语搭配，评分公式显式（文档频率 × 词长 × 标题通道）
 - **选题助手**：高校内容节点日历 + 历史同期表现 + LLM 建议（可选，显式按钮触发）
-- **Word 月报**：一键导出成文格式的月度报告（read_user 口径 + 下月节点预告）
+- **Word 月报**：按当前账号选择月份生成，或下载该账号最近 12 份报告（`read_user` 口径 + 下月节点预告）
 - **每日自动分析**：常驻 worker（08:10 同步 + 缺口回补 + 正文抓取 + 分类），管理面板补跑
 - **数据可信**：同步终点截断到昨日、「账号 × 发表日」分片水位、延迟数据重查、
   统计口径拆分（内容队列 / 自然日）、生命周期只用成熟文章
@@ -21,12 +21,15 @@ datacube 接口同步**逐篇阅读数据**与**文章正文**，提供看板、
 
 ## 快速开始
 
+日常查看使用分析看板；只有点「管理」或某个任务入口才进入管理工作区。首次配置按「设置本地管理员密码 → 添加账号 → 数据起点与同步 → 返回分析看板」操作。升级已有实例保留旧密码，无须再运行 `admin-passwd`。
+
 ### Docker Compose（推荐）
 
 ```bash
 git clone https://github.com/neon9809/mp-assistant.git && cd mp-assistant
 docker compose up -d                 # migrate → app(8501) + worker
-# 首次打开 8501：管理 → 设置管理员密码 → 新增账号（可选模拟数据或真实凭据）
+# 仅新实例：在部署主机的可信交互终端运行，按提示输入两次独立管理员密码
+docker compose exec app python -m mpan.ingest admin-passwd
 open http://localhost:8501
 ```
 
@@ -34,31 +37,30 @@ open http://localhost:8501
 多账号）都能在管理面板完成并持久化；需要手动配置时，把文件放 `config/config.toml`
 （compose 已挂载 `./config:/app/config:ro`，双路径自动探测）。
 
-compose 同时带 `image` 与 `build`：本地有源码时自动构建；发布后把 `image` 换成你的
-GHCR 地址即可免构建。镜像多架构（`linux/amd64` + `linux/arm64`）：
-
-```bash
-docker pull ghcr.io/neon9809/mp-assistant:latest
-```
+默认从当前工作树构建 `localhost/mp-assistant:local`，三个服务共用，不拉取 GHCR 应用镜像。
+要部署发布版，请按[部署文档第 2 节](docs/DEPLOYMENT.md#2-docker-compose-部署推荐)显式选择
+`docker-compose.ghcr.yml` 和已验证的镜像摘要。两种方式默认都只监听 `127.0.0.1:8501`。
 
 ### 源码部署
 
 ```bash
 git clone https://github.com/neon9809/mp-assistant.git && cd mp-assistant
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-python -m mpan.ingest sync   # 账号需先在管理面板新增（或 config.toml [[accounts]]）           # 同步（终点自动截断到昨日；缺口自动回补）
-python -m mpan.ingest status         # 水位 / 分片 / 正文失败状态
-python -m streamlit run app/app.py   # 看板 http://localhost:8501
-python -m mpan.worker                # 常驻 worker：每天 08:10 同步 + 补漏（推荐）
-python -m mpan.report --month 2026-11          # Word 月报
-python -m mpan.topics --days 45                # 选题助手
+.venv/bin/python scripts/migrate.py       # 首次建库或升级旧库，成功后再启动服务
+.venv/bin/python -m mpan.ingest admin-passwd  # 仅新实例，在可信交互终端执行
+.venv/bin/streamlit run app/app.py --server.address 127.0.0.1
+# 另开终端，配置账号后：
+.venv/bin/python -m mpan.ingest sync      # 同步到昨日，自动回补缺口
+.venv/bin/python -m mpan.ingest status    # 水位 / 分片 / 正文失败状态
+.venv/bin/python -m mpan.report --month 2026-11 --account-id 2 --account-name '校园号'  # 替换为目标 ID 和内部名
+.venv/bin/python -m mpan.topics --days 45        # 选题助手
+.venv/bin/python -m mpan.worker           # 常驻 worker：每天 08:10 同步 + 补漏
 ```
 
 详细部署（配置字段、管理员初始化、HTTPS 反代、备份恢复、升级迁移）见
 **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)**。
 
-首次启动后进入管理面板设置管理员密码 / TOTP；Mock 模式（`mock = true`）无需任何凭据即可
-体验全部功能。
+`admin-passwd` 在已有实例上会重设管理员密码。CI 或非 TTY 环境请跳过这一步，保持入口关闭，改在可信交互终端执行；不要加 `-T` 或通过管道传密码。初始化后刷新网页，解锁管理面板并新增账号（Mock 无需公众号凭据）。管理员密码不保护看板；开放 HTTPS 入口前请单独配置看板门禁。
 
 ## 文档导航
 
@@ -66,6 +68,7 @@ python -m mpan.topics --days 45                # 选题助手
 |---|---|
 | [docs/PRD.md](docs/PRD.md) | 产品需求：背景、目标用户、功能需求、非目标、路线图 |
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | 部署：Docker / 源码、配置、安全初始化、备份、升级 |
+| [安全升级指南](docs/SECURITY_UPGRADE.md) | 旧令牌失效、已有密码保留、TOTP 兼容性与签名密钥轮换 |
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | 开发：架构、模块地图、口径设计、测试、迁移、发布流程 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本历史 |
 
@@ -84,6 +87,10 @@ python -m mpan.topics --days 45                # 选题助手
 | 数据起点 | 官方逐篇数据有可查时间范围限制，超出范围的日期无法补抓（以接口实际返回为准） |
 | 同步终点 | 一律**昨天**（官方当日数据未定稿）；任何失败日期不推进完成水位 |
 | 配额 | 稳态下每轮接口调用 = 计划天数 × 3（逐篇 + 粉丝增减 + 累计粉丝）；已完成分片不再查询；`sync_runs.api_calls` 可核对 |
+
+**月报归属**：新文件名为 `账号<ID>_<身份指纹>_月报_YYYY-MM.docx`。指纹来自数据库中的账号内部名、AppID 和账号创建时间，不使用显示别名。历史列表只显示 ID 和指纹均匹配的报告。恢复原账号记录后仍可下载；复用 ID、重建账号或更改内部名、AppID 后，请重新生成。CLI 仍支持仅传 ID，恢复数据库后的定时任务建议同时传 `--account-name` 校验内部名。
+
+**旧月报**：`月报_YYYY-MM.docx` 和仅带整数 ID 的 `账号<ID>_月报_YYYY-MM.docx` 都原样保留在 `data/reports`，不迁移、不列入下载列表。分发前请按目标账号和月份重新生成并核对抬头与总数，不要仅改文件名。
 
 ## 同步机制
 
@@ -130,14 +137,14 @@ app/                    Streamlit 看板（app.py + data_access / ui_charts / ad
 - **登录限流**：15 分钟窗口错 5 次锁定；管理操作写审计日志
 - 凭据写入 settings.json：原子落盘 + 0600 权限；正文抓取仅允许 mp.weixin.qq.com https 链接
 - 公网暴露必须加 HTTPS 反代；`config.toml`（AppSecret / totp_secret）不提交 git
-- 备份：`scripts/backup_db.py`（Python backup API → gzip → 恢复校验 → 保留 14 天）
+- SQLite 备份默认保留 14 天，不含配置或凭据。恢复时先停库，再用 `scripts/backup_db.py --restore` 校验并替换；不要直接解压覆盖现库。源码与 Compose 的完整命令见[部署文档第 7 节](docs/DEPLOYMENT.md#7-备份与恢复)。
 
 安全设计细节见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) 的「安全初始化」一节。
 
 ## 开发
 
 ```bash
-python -m pytest tests/       # 113 项测试（同步不变量 / 口径不变量 / 门禁 / AppTest 冒烟）
+python -m pytest tests/       # 同步不变量 / 口径不变量 / 门禁 / AppTest 冒烟
 ruff check app/ mpan/ tests/  # 代码风格
 python scripts/migrate.py     # 幂等迁移入口（空库 / 旧库 / 已 stamp 库都能跑）
 ```

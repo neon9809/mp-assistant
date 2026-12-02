@@ -198,7 +198,7 @@ def sync_start(conf: Dict[str, Any]) -> dt.date:
         return dt.date.fromisoformat(DATA_ORIGIN)
 
 
-def db_url(conf: Dict[str, Any]) -> str:
+def db_url(conf: Dict[str, Any], *, for_restore: bool = False) -> str:
     """数据库 URL。
 
     v0.5.1：相对路径的 SQLite URL（sqlite:///data/mpan.db）按配置根 _root() 解析成绝对路径，
@@ -207,7 +207,11 @@ def db_url(conf: Dict[str, Any]) -> str:
     """
     raw = os.environ.get("MPAN_DB_URL") or conf["app"].get("db_url", _DEFAULTS["app"]["db_url"])
     if raw.startswith("sqlite:///") and not raw.startswith("sqlite:////"):
-        p = (_root() / raw[len("sqlite:///"):]).resolve()
+        p = _root() / raw[len("sqlite:///"):]
+        if for_restore:
+            # Keep the configured components (even before "..") for link checks before any write.
+            return "sqlite:///" + str(p.absolute())
+        p = p.resolve()
         p.parent.mkdir(parents=True, exist_ok=True)
         return "sqlite:///" + str(p)  # str(p) 以 / 开头 → sqlite:////abs/path
     return raw

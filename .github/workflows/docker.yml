@@ -1,7 +1,7 @@
 name: docker
 
 # 多架构镜像构建发布到 GHCR：
-#   push main        → ghcr.io/<owner>/<repo>:main, :latest, :sha-xxxxxxx
+#   push main        → ghcr.io/<owner>/<repo>:main, :sha-xxxxxxx
 #   push tag v1.2.3  → ghcr.io/<owner>/<repo>:1.2.3, :1.2, :latest, :sha-xxxxxxx
 #   pull_request     → 只构建验证，不推送
 # 权限：GITHUB_TOKEN 自带，无需额外 secret；首次发布后需把包设为 Public（或按需私有）。
@@ -16,13 +16,28 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 env:
   REGISTRY: ghcr.io
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: python -m pip install -r requirements.txt pytest
+      - run: python -m pytest
+
   build-push:
+    needs: test
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -42,7 +57,7 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GHCR
-        if: github.event_name != 'pull_request'
+        if: github.event_name == 'push'
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
@@ -54,19 +69,20 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ steps.image.outputs.name }}
+          # auto: only stable semver tags generate latest, not main or prereleases.
+          flavor: latest=auto
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
-            type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Build & push（amd64 + arm64）
         uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name != 'pull_request' }}
+          push: ${{ github.event_name == 'push' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha

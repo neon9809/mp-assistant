@@ -145,7 +145,7 @@ PROTECTED = protected_pages(CONF)
 AUTHED = is_authed(CONF)
 if GATE_ON and not AUTHED and not noauth_allowed(CONF) and not trust_waited():
     # 首次加载、浏览器令牌尚未回报：先不画登录门，避免信任用户看到闪一下
-    st.write("…")
+    st.caption("正在检查此设备的登录状态。若未自动进入，可手动验证。")
     if st.button("验证", key="force_login_form"):
         st.session_state["__trust_raw__"] = "{}"
         st.rerun()
@@ -187,16 +187,16 @@ def px_bar_finish(w):
                       xaxis_title=None, yaxis_title=None)
     return fig
 
+RANK_VIEWS = ["总榜", "增量榜", "完读率", "订阅观众", "朋友圈", "算法推荐", "好友转发", "搜一搜"]
+
+
 def render_rank_views(df: pd.DataFrame, acc_id: int, label: str,
-                      only_ids: Optional[List[int]] = None):
+                      only_ids: Optional[List[int]] = None, view: str = "总榜"):
     """榜单子视图渲染（「榜单」与「专题榜单」共用）。
 
     子榜：总榜 / 增量榜 / 完读率 / 订阅观众 / 朋友圈 / 算法推荐 / 好友转发 / 搜一搜，
     全部基于传入的 df（专题榜单传入成员文章子集；增量与生命周期按 only_ids 过滤）。
     """
-    VIEWS = ["总榜", "增量榜", "完读率", "订阅观众", "朋友圈", "算法推荐", "好友转发", "搜一搜"]
-    view = st.segmented_control("榜单视图", VIEWS, default="总榜",
-                                label_visibility="collapsed") or "总榜"
     scene_map = {"订阅观众": "公众号消息", "朋友圈": "朋友圈", "算法推荐": "推荐",
                  "好友转发": "聊天会话", "搜一搜": "搜一搜"}
 
@@ -226,6 +226,7 @@ def render_rank_views(df: pd.DataFrame, acc_id: int, label: str,
         )
         st.plotly_chart(scene_stack_bar(top))
         if name == "总榜" and conf_llm_enabled():
+            summary_key = ("board_summary", acc_id, label, tuple(top["msgid"]))
             if st.button("让大模型总结这份榜单的特征", key="llm_board"):
                 recs = [{"title": r["标题"], "read_user": int(r["总阅读人数"]),
                          "share_user": int(r.get("分享人数", 0)),
@@ -235,9 +236,11 @@ def render_rank_views(df: pd.DataFrame, acc_id: int, label: str,
                 with st.spinner("生成中…"):
                     text = mpan_llm.board_summary(label, recs, {})
                 if text:
-                    st.success(text)
+                    st.session_state.setdefault("board_summaries", {})[summary_key] = text
                 else:
                     st.error(f"LLM 调用失败：{mpan_llm.LAST_ERROR or '未知原因'}")
+            if summary := st.session_state.get("board_summaries", {}).get(summary_key):
+                st.success(summary)
 
     if view == "增量榜":
         win = st.segmented_control("增量窗口", ["近 1 天", "近 7 天"],
@@ -338,40 +341,75 @@ def _is_mock(name: str) -> bool:
     return True
 
 
-b_brand, b_mode, b_val, b_acc, b_mgr = st.columns([2.6, 1.3, 1.3, 1.9, 0.95],
-                                                  vertical_alignment="center")
-# v0.1.6：无账号时不再注入内置模拟账号——横幅与管理入口照常渲染，
-# 跳过口径控件与数据区，引导用户在管理面板完成初始化并新增账号。
-if not accts:
-    with b_acc:
-        st.caption("**未配置账号**")
-    with b_mgr:
-        if st.button("管理 🔒" if _locked("管理") else "管理"):
-            st.session_state["show_admin"] = True
-    if st.session_state.get("show_admin"):
-        render_admin_dialog("", CONF)
-    st.info("还没有任何公众号账号。点击右上角「管理」完成首次初始化，"
-            "然后在「公众号凭据」新增账号（可选模拟数据或真实凭据），保存后即可开始同步与分析。")
-    st.stop()
+def open_management(task=None):
+    st.session_state["show_admin"] = True
+    if task:
+        st.session_state["admin_task"] = task
+
+
+b_brand, b_acc, b_mgr = st.columns([3, 2, 1], vertical_alignment="center")
 with b_brand:
     st.markdown(
         '<div class="brand-bar"><div class="brand-logo">析</div><div>'
         f'<div class="brand-name">{APP_NAME}</div>'
         f'<div class="brand-sub">{APP_EN} {APP_VER} · 微信公众号运营数据整合分析 · 开源内测版</div>'
         "</div></div>", unsafe_allow_html=True)
-today = dt.date.today()
-PUB_MONTHS = months_with_data()  # 有发文记录的月份（YYYY-MM，升序）——有数据才显示
+with b_acc:
+    if len(accts) > 1:
+        acc_id, acc_name, _ = st.selectbox("当前公众号", accts, format_func=lambda x: _disp(x[1]),
+                                            key="current_account")
+    elif accts:
+        acc_id, acc_name, _ = accts[0]
+        st.text(f"当前公众号：{_disp(acc_name)}")
+    else:
+        acc_name = ""
+with b_mgr:
+    if st.session_state.get("show_admin"):
+        if st.button("返回分析看板", key="back_to_analysis"):
+            st.session_state["show_admin"] = False
+            st.rerun()
+    elif accts:
+        st.button("管理 🔒" if _locked("管理") else "管理", key="open_manage",
+                  on_click=open_management)
 
-with b_mode:
-    mode = st.selectbox("统计口径", ["年度", "学期", "月度"])
-with b_val:
+if st.session_state.get("show_admin"):
+    st.header("管理工作区")
+    st.caption("在这里管理账号、同步数据或导出报告。完成后可返回分析看板。")
+    render_admin_dialog(acc_name, CONF)
+    st.stop()
+
+if not accts:
+    st.header("连接第一个公众号")
+    st.write("先在服务器设置管理员密码，再添加公众号并同步数据。也可以先用模拟账号体验分析。")
+    st.button("开始配置", type="primary", on_click=open_management, args=("公众号凭据",))
+    st.stop()
+
+today = dt.date.today()
+NAV = PAGES[:-1]
+nav = st.segmented_control("导航", NAV, default=NAV[0], key="main_nav",
+                           label_visibility="collapsed") or NAV[0]
+if _locked(nav):
+    locked_page(CONF, nav)
+    st.stop()
+
+st.header(nav)
+view = "总榜"
+if nav in (NAV[1], NAV[4]):
+    view = st.segmented_control("榜单视图", RANK_VIEWS, default="总榜",
+                                key=f"rank_view_{nav}") or "总榜"
+
+has_period = nav in (NAV[0], NAV[2]) or (nav == NAV[1] and view != "增量榜")
+if has_period:
+    PUB_MONTHS = months_with_data(acc_id)
+    b_mode, b_val = st.columns(2)
+    mode = b_mode.selectbox("统计口径", ["年度", "学期", "月度"])
     if mode == "年度":
         years = sorted({int(m[:4]) for m in PUB_MONTHS}) or [today.year]
-        year = st.selectbox("年份", years, index=len(years) - 1)
+        year = b_val.selectbox("年份", years, index=len(years) - 1)
         bounds, label = period_bounds_year(year), f"{year} 年"
     elif mode == "月度":
         opts = [m for m in PUB_MONTHS if m <= today.strftime("%Y-%m")] or [today.strftime("%Y-%m")]
-        pick = st.selectbox("月份", opts, index=len(opts) - 1)
+        pick = b_val.selectbox("月份", opts, index=len(opts) - 1)
         y, m = int(pick[:4]), int(pick[5:])
         bounds, label = period_bounds_month(y, m), f"{y} 年 {m} 月"
     else:
@@ -384,42 +422,24 @@ with b_val:
         else:
             started = [i for i, (_nm, s0, _s1) in enumerate(sems) if s0 <= today]
             cur_idx = started[-1] if started else max(0, len(sems) - 2)
-        sem_label = st.selectbox("学期", [s[0] for s in sems], index=cur_idx)
+        sem_label = b_val.selectbox("学期", [s[0] for s in sems], index=cur_idx)
         bounds, label = ((dt.date.fromisoformat(PUB_MONTHS[0] + "-01") if PUB_MONTHS else dt.date(today.year, 1, 1)), dt.date.today()), "全部"
         for name, s0, s1 in sems:
             if name == sem_label:
                 bounds, label = (s0, s1), name
-# v0.1.3：单账号部署不再显示账号下拉（避免「只有一个选项的选择器」）；显示名用 display_name 别名
-if len(accts) > 1:
-    acc_id, acc_name, _ = st.selectbox(
-        "公众号", accts, format_func=lambda x: _disp(x[1]), label_visibility="collapsed")
+    df = load_rows(acc_id, *bounds, include_text=nav == NAV[2])
 else:
-    acc_id, acc_name, _ = accts[0]
-with b_acc:
-    if len(accts) > 1 or _disp(acc_name) != acc_name or _is_mock(acc_name):
-        st.caption(f"**{_disp(acc_name)}**" + ("（模拟）" if _is_mock(acc_name) else ""))
-    elif _is_mock(acc_name):
-        st.caption("**模拟数据**")
-with b_mgr:
-    if st.button("管理 🔒" if _locked("管理") else "管理"):
-        st.session_state["show_admin"] = True
-
-if st.session_state.get("show_admin"):
-    render_admin_dialog(acc_name, CONF)
-
-df = load_rows(acc_id, bounds[0], bounds[1])
-
-# ------------------------------------------------------------------ 横幅选项卡导航
-NAV = PAGES[:-1]  # 导航页；PAGES 末尾的「管理」是管理面板入口
-nav = st.segmented_control("导航", NAV, default=NAV[0], key="main_nav",
-                           label_visibility="collapsed") or NAV[0]
+    label = {NAV[1]: "截至最新统计日", NAV[3]: "未来选题窗口",
+             NAV[4]: "全历史专题", NAV[5]: "最近同步状态"}[nav]
+st.caption(f"{_disp(acc_name)} · {'模拟数据' if _is_mock(acc_name) else '真实账号'} · {label}")
 
 # ------------------------------------------------------------------ 总览
 if nav == NAV[0]:
     if _locked(NAV[0]):
         locked_page(CONF, NAV[0])
     elif df.empty:
-        st.info("该区间暂无数据。")
+        st.info("该区间暂无统计。可切换时间范围，或前往管理工作区同步当前账号。")
+        st.button("前往数据同步", key="empty_sync", on_click=open_management, args=("数据起点与同步",))
     else:
         st.caption(caliber_note() + "　数据与统计说明：官方逐篇数据只保留发表后 30 天。")
         total_read = int(df["总阅读人数"].sum())
@@ -451,10 +471,10 @@ if nav == NAV[0]:
 if nav == NAV[1]:
     if _locked(NAV[1]):
         locked_page(CONF, NAV[1])
-    elif df.empty:
+    elif has_period and df.empty:
         st.info("该区间暂无数据。")
     else:
-        render_rank_views(df, acc_id, label)
+        render_rank_views(df if has_period else pd.DataFrame(), acc_id, label, view=view)
 
 # ------------------------------------------------------------------ 专题榜单（v0.5.6）
 if nav == NAV[4]:
@@ -464,23 +484,22 @@ if nav == NAV[4]:
         boards = topic_boards(acc_id)
         if not boards:
             st.info("还没有专题榜单：在「管理」→「专题榜单」中创建，并搜索勾选推文加入。")
+            st.button("管理专题榜单", on_click=open_management, args=("专题榜单",))
         else:
             t_left, t_right = st.columns([3, 1.2], vertical_alignment="center")
             with t_right:
                 board_pick = st.selectbox("查看榜单", [b[1] for b in boards],
                                           key="topic_pick", label_visibility="collapsed")
             board_id = next(b[0] for b in boards if b[1] == board_pick)
-            ids, msgids = topic_board_ids(board_id)
-            full_start = (dt.date.fromisoformat(PUB_MONTHS[0] + "-01") if PUB_MONTHS
-                          else dt.date(today.year, 1, 1))
-            df_all = load_rows(acc_id, full_start, today)
-            df_topic = df_all[df_all["msgid"].isin(set(msgids))] if msgids else df_all.iloc[0:0]
-            st.caption(f"专题榜单「{board_pick}」 · 成员 {len(df_topic)} 篇 · 右上角切换榜单；"
+            ids, _ = topic_board_ids(board_id)
+            df_topic = load_rows(acc_id, dt.date.min, today, include_text=False, board_id=board_id)
+            st.caption(f"专题榜单「{board_pick}」 · 成员 {len(ids)} 篇 · 有统计 {len(df_topic)} 篇；"
                        "子榜口径与「榜单」页一致。")
             if df_topic.empty:
-                st.info("该榜单还没有成员文章：在「管理」→「专题榜单」中搜索并勾选推文加入。")
+                st.info("成员文章暂无统计，请先同步。" if ids else "该榜单还没有成员文章，请先添加。")
+                st.button("管理专题榜单", on_click=open_management, args=("专题榜单",))
             else:
-                render_rank_views(df_topic, acc_id, f"专题「{board_pick}」", only_ids=ids)
+                render_rank_views(df_topic, acc_id, f"专题「{board_pick}」", only_ids=ids, view=view)
 
 # ------------------------------------------------------------------ 关键词
 if nav == NAV[2]:
@@ -613,7 +632,7 @@ if nav == NAV[3]:
                     st.write("往期暂无数据（首次遇到该节点）")
                 if conf_llm_enabled():
                     btn_key = f"llm_tip_{node.id}"
-                    cache_key = f"llm_tip_cache_{node.id}"
+                    cache_key = f"llm_tip_cache_{acc_id}_{node.id}"
                     if st.button(f"生成「{node.name}」的 LLM 选题建议", key=btn_key,
                                  disabled=budget_left <= 0,
                                  help=f"显式生成，结果缓存；今日剩余调用额度 {budget_left}"):
@@ -715,6 +734,7 @@ if nav == NAV[5]:
             st.caption("最近一次：" + last.message[:200])
 
         st.subheader("最近 10 次同步")
+        st.button("管理同步任务", on_click=open_management, args=("数据起点与同步",))
         if not runs:
             st.info("还没有同步记录；worker 定时任务或管理员手动补跑后写入。")
         else:

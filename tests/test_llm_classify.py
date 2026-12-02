@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 
 from conftest import PUB_START
 
@@ -88,6 +89,29 @@ def test_llm_failure_falls_back_to_rule(account, monkeypatch):
         assert all(a.cat_source == "rule" for a in rows)
     finally:
         s.close()
+
+
+def test_worker_classification_uses_config_without_ui(account, monkeypatch):
+    from functools import partial
+
+    from mpan import llm, worker
+    from mpan.db import Article, session
+
+    _enable_llm()
+    art, = _mk_articles(account, n=1)
+    monkeypatch.setattr(llm, "_CONF", {"enabled": False})
+    calls = []
+
+    def chat(conf, messages, timeout):
+        calls.append((conf["base_url"], conf["api_key"], conf["model"]))
+        return json.dumps({"结果": [{"id": art.msgid, "类别": "科研进展"}]})
+
+    monkeypatch.setattr(llm, "_chat", chat)
+    monkeypatch.setattr(worker, "sync_account", partial(worker.sync_account, end=PUB_START, sleep_s=0))
+    assert worker.run_once()
+    assert calls == [("https://llm.example/v4", "test-key", "test-model")]
+    with session() as s:
+        assert s.get(Article, art.id).cat_source == "llm"
 
 
 def test_llm_disabled_uses_rule(account):

@@ -1,6 +1,6 @@
 # 开发文档
 
-适用版本：v0.5.6 · 面向参与开发的工程师
+适用版本：v0.1.8 · 面向参与开发的工程师
 
 ## 1. 技术路线
 
@@ -157,6 +157,6 @@ alembic revision --autogenerate -m "..."    # 改模型后生成迁移
 1. 版本号三处同步：`mpan/constants.py APP_VER`、`mpan/__init__.py __version__`、`pyproject.toml version`；
 2. `CHANGELOG.md` 新条目（用户可感知的变化，按功能/修复/安全分组）；
 3. 测试全绿 + ruff 全绿；本地 Docker 构建通过；
-4. 打 tag（`v0.5.7`）推送 → GitHub Actions 自动构建多架构镜像发布 GHCR
+4. 推送与项目版本一致的 tag（如 `v0.1.8`），由 GitHub Actions 测试、构建并发布多架构镜像至 GHCR
    （`.github/workflows/docker.yml`，amd64 + arm64）；
-5. 发布后 `docker compose pull` 验证镜像可拉取、`migrate` 服务可跑。
+5. 发布后按[部署文档第 2 节](DEPLOYMENT.md#2-docker-compose-部署推荐)选择 GHCR 覆盖文件及该版本的摘要，在临时部署目录执行 `docker compose pull && docker compose up -d --no-build`，确认 `migrate` 成功。默认 Compose 测的是工作树构建，不是发布产物。

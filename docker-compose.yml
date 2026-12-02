@@ -2,11 +2,11 @@ services:
   # 一次性迁移：app/worker 等它成功后再启动，避免两容器并发 create_all / ALTER TABLE（审计 P1-6）。
   # 旧库（v0.5 自动建表、未 stamp）也能处理：scripts/migrate.py 会先 stamp 初始版本再 upgrade。
   #
-  # 镜像说明：发布后 GHCR 有多架构镜像（amd64/arm64）。把下面的 image 换成你的镜像地址
-  # （如 ghcr.io/your-name/mp-assistant:latest）即可免本地构建；保留 build: . 时 compose
-  # 优先本地构建（适合开发/自托管源码场景）。
+  # migrate 构建当前工作树一次，app/worker 只使用同一份本地镜像。
+  # GHCR 部署须显式添加 docker-compose.ghcr.yml。
   migrate:
-    image: ghcr.io/neon9809/mp-assistant:latest
+    image: &local_image localhost/mp-assistant:local
+    pull_policy: build
     build: .
     command: ["python", "scripts/migrate.py"]
     volumes:
@@ -17,10 +17,10 @@ services:
     restart: "no"
 
   app:
-    image: ghcr.io/neon9809/mp-assistant:latest
-    build: .
+    image: *local_image
+    pull_policy: never
     ports:
-      - "8501:8501"
+      - "127.0.0.1:8501:8501"
     volumes:
       - ./data:/app/data
       - ./config:/app/config:ro   # config.toml 可选：放 config/config.toml；不提供则全部用管理面板配置
@@ -39,8 +39,8 @@ services:
       start_period: 20s
 
   worker:
-    image: ghcr.io/neon9809/mp-assistant:latest
-    build: .
+    image: *local_image
+    pull_policy: never
     command: ["python", "-m", "mpan.worker"]
     volumes:
       - ./data:/app/data

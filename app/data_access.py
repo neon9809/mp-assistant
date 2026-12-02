@@ -11,24 +11,28 @@ from typing import List
 
 import pandas as pd
 import streamlit as st
+from sqlalchemy import func
+from sqlalchemy.orm import load_only
 
-from mpan.analysis import latest_stats, maturity_of, month_range, period_bounds_month
+from mpan.analysis import latest_stats_query, maturity_of, month_range, period_bounds_month
 from mpan.constants import BIG_MAP, CALIBER_QUEUE_NOTE, SCENES
-from mpan.db import Account, Article, ContentNode, DailyAccount, session
+from mpan.db import Account, Article, ArticleStat, ContentNode, DailyAccount, session
 from mpan.nlp import aggregate_keywords, extract_keywords, keyword_input
 from mpan.topics import node_history
 
 
 @st.cache_data(ttl=120)
-def months_with_data() -> list:
-    """有发文记录的月份列表（YYYY-MM，升序）——年份/月份下拉只显示有数据的选项。"""
-    from sqlalchemy import func
+def months_with_data(account_id: int | None = None) -> list:
+    """账号有发文的月份（YYYY-MM，升序）；无参兼容旧版全账号下拉。"""
     s = session()
     try:
-        rows = s.query(func.strftime("%Y-%m", Article.publish_date)).distinct().all()
+        month = func.strftime("%Y-%m", Article.publish_date)
+        query = s.query(month)
+        if account_id is not None:
+            query = query.filter(Article.account_id == account_id)
+        return [m for (m,) in query.distinct().order_by(month) if m]
     finally:
         s.close()
-    return sorted(m for (m,) in rows if m)
 
 
 @st.cache_data(ttl=30)
@@ -63,14 +67,22 @@ def accounts() -> list:
 
 
 @st.cache_data(ttl=60)
-def load_rows(account_id: int, start: dt.date, end: dt.date) -> pd.DataFrame:
+def load_rows(account_id: int, start: dt.date, end: dt.date, *,
+              include_text: bool = True, board_id: int | None = None) -> pd.DataFrame:
     """内容队列口径：期内发表 × 每篇最新快照；带 as_of / 文章年龄 / 成熟度。"""
     s = session()
     try:
-        rows = latest_stats(s, account_id, start, end)
+        fields = [Article.msgid, Article.title, Article.publish_date, Article.category]
+        if include_text:
+            fields.extend((Article.digest, Article.body_text))
+        rows = latest_stats_query(s, account_id, start, end, board_id=board_id).options(
+            load_only(*fields, raiseload=True),
+            load_only(ArticleStat.read_user, ArticleStat.share_user, ArticleStat.read_finish_rate,
+                      ArticleStat.stat_date, ArticleStat.sources_json, raiseload=True))
         recs = []
         for art, stt in rows:
-            recs.append({
+            sources = stt.sources
+            rec = {
                 "msgid": art.msgid,
                 "标题": art.title, "发布日期": art.publish_date,
                 "分类": art.category or "未分类", "总阅读人数": stt.read_user,
@@ -79,10 +91,11 @@ def load_rows(account_id: int, start: dt.date, end: dt.date) -> pd.DataFrame:
                 "最新统计日": stt.stat_date,
                 "文章年龄": (stt.stat_date - art.publish_date).days,
                 "成熟度": "成熟" if maturity_of(art.publish_date, stt.stat_date) == "mature" else "增长中",
-                **{sc: stt.sources.get(sc, 0) for sc in SCENES},
-                # (标题, 摘要+正文)：关键词提取的标题通道输入
-                "文本": keyword_input(art.title, art.digest, art.body_text),
-            })
+                **{sc: sources.get(sc, 0) for sc in SCENES},
+            }
+            if include_text:
+                rec["文本"] = keyword_input(art.title, art.digest, art.body_text)
+            recs.append(rec)
         return pd.DataFrame(recs)
     finally:
         s.close()

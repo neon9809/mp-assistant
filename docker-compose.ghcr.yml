@@ -1,0 +1,11 @@
+# Explicit override for registry deployments. Keep runtime settings from docker-compose.yml.
+x-release: &release
+  image: ghcr.io/neon9809/mp-assistant@sha256:${MPAN_IMAGE_SHA256:?Set the verified GHCR image digest (64 hex digits)}
+  pull_policy: missing
+
+services:
+  migrate:
+    <<: *release
+    build: !reset null
+  app: *release
+  worker: *release

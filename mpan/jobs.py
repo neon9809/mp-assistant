@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import fcntl
 import json
 import os
 import secrets
@@ -52,47 +53,61 @@ def pending_jobs() -> List[Dict]:
     for p in sorted(_jobs_dir().glob("*.json")) if _jobs_dir().exists() else []:
         try:
             out.append(json.loads(p.read_text(encoding="utf-8")))
-        except Exception:
-            p.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            continue
     return out
 
 
 def claim_job() -> Optional[Dict]:
-    """领取最早的一个任务（.json → .claim）；没有则 None。"""
+    """任务 inode 上的独占租约随进程退出而释放；无主的 .claim 可直接续领。"""
     d = _jobs_dir()
     if not d.exists():
         return None
-    for p in sorted(d.glob("*.json")):
+    for p in sorted([*d.glob("*.json"), *d.glob("*.claim")]):
         try:
-            job = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            p.unlink(missing_ok=True)
+            lease = p.open(encoding="utf-8")
+        except FileNotFoundError:
             continue
-        claim = p.with_suffix(".claim")
         try:
-            os.replace(p, claim)
-        except OSError:
-            continue
-        job["_path"] = str(claim)
-        return job
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Between open and flock the previous owner may have finished or released it.
+            if not os.path.samestat(os.fstat(lease.fileno()), p.stat()):
+                lease.close()
+                continue
+            job = json.load(lease)
+            if not isinstance(job, dict):
+                raise ValueError("expected job object")
+            claim = p.with_suffix(".claim")
+            if p != claim:
+                p.rename(claim)
+            job.update(_path=str(claim), _lease=lease)
+            return job
+        except (BlockingIOError, FileNotFoundError):
+            lease.close()
+        except ValueError:
+            p.rename(p.with_suffix(".invalid"))
+            lease.close()
+        except BaseException:
+            lease.close()
+            raise
     return None
 
 
 def finish_job(job: Dict) -> None:
     """任务完成（无论成败）：删除 .claim 文件。"""
-    p = Path(job.get("_path", ""))
-    if p.name.endswith(".claim"):
-        p.unlink(missing_ok=True)
+    lease = job.pop("_lease", None)
+    if lease is not None and not lease.closed:
+        with lease:
+            Path(job["_path"]).unlink()
 
 
 def release_job(job: Dict) -> None:
     """无法执行（例如锁被外部进程占用）：.claim 改回 .json，下个周期再领。"""
-    p = Path(job.get("_path", ""))
-    if p.name.endswith(".claim"):
-        try:
-            os.replace(p, p.with_suffix(".json"))
-        except OSError:
-            pass
+    lease = job.pop("_lease", None)
+    if lease is not None and not lease.closed:
+        with lease:
+            p = Path(job["_path"])
+            p.rename(p.with_suffix(".json"))
 
 
 def heartbeat_touch() -> None:

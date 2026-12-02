@@ -58,11 +58,11 @@ def sync_one_account(cfg: dict, trigger: str, full: bool = False) -> str:
 
 def run_once(trigger: str = "worker") -> bool:
     """跑一轮全账号同步；被锁占用或接口失败返回 False（不抛出）。"""
-    jobs.heartbeat_touch()
     conf = load_config()
     ok = True
     for cfg in conf["accounts"]:
-        ok = ok and sync_one_account(cfg, trigger) == "ok"
+        if sync_one_account(cfg, trigger) != "ok":
+            ok = False
     return ok
 
 
@@ -72,13 +72,17 @@ def service_jobs() -> str:
     job = jobs.claim_job()
     if not job:
         return "none"
-    conf = load_config()
-    cfg = next((c for c in conf["accounts"] if c["name"] == job.get("account")), None)
-    if cfg is None:
-        log.warning("任务账号不存在，丢弃: %s", job.get("account"))
-        jobs.finish_job(job)
-        return "error"
-    result = sync_one_account(cfg, trigger="admin", full=bool(job.get("full")))
+    try:
+        conf = load_config()
+        cfg = next((c for c in conf["accounts"] if c["name"] == job.get("account")), None)
+        if cfg is None:
+            log.warning("任务账号不存在，丢弃: %s", job.get("account"))
+            result = "error"
+        else:
+            result = sync_one_account(cfg, trigger="admin", full=bool(job.get("full")))
+    except BaseException:
+        jobs.release_job(job)
+        raise
     if result == "locked":
         jobs.release_job(job)   # 外部进程（CLI）正持锁：下个周期再试
     else:
@@ -96,7 +100,7 @@ def main() -> None:
     args = ap.parse_args()
 
     if args.once:
-        sys.exit(0 if run_once() else 1)
+        sys.exit(0 if run_once(trigger="cron") else 1)
 
     try:
         from apscheduler.executors.pool import ThreadPoolExecutor

@@ -1,7 +1,6 @@
 """Alembic 迁移环境（P2-2）：模型变更走 revision，不再依赖 create_all 承担升级。"""
 from __future__ import annotations
 
-import os
 import sys
 from pathlib import Path
 
@@ -18,9 +17,7 @@ target_metadata = Base.metadata
 
 
 def _url() -> str:
-    return (os.environ.get("MPAN_DB_URL")
-            or db_url(load_config())
-            or "sqlite:///data/mpan.db")
+    return db_url(load_config())
 
 
 def run_migrations_offline() -> None:

@@ -36,7 +36,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from sqlalchemy import case, or_
+from sqlalchemy import case, func, or_
 from sqlalchemy.orm import Session
 
 from . import article_fetcher
@@ -68,6 +68,7 @@ BODY_BATCH_PER_RUN = 30                 # 单次同步最多处理的正文条�
 BODY_MAX_ATTEMPTS = 8                   # 超过即进死信（fetch_dead），管理面板可重置
 BODY_RETRY_BACKOFF_H = (1, 6, 24, 72, 168, 168, 168)  # 第 n 次失败后等待的小时数
 PLAN_DAYS_CAP = 500                     # 单轮最多回补的天数（剩余缺口后续轮次继续）
+FOLLOWER_BACKFILL_DAYS = 10             # 额外粉丝补查：每个日期最多两次接口调用
 EMPTY_DAY_GRACE_DAYS = 2                # 无文章日：再宽限 N 天仍为空才判 complete（防索引延迟）
 TRIGGERS = ("manual", "cron", "admin", "worker", "history")
 
@@ -104,7 +105,7 @@ def sync_lock(timeout_s: int = 0):
 
 # ---------------------------------------------------------------- 重试与查询
 def _query_day(client, d: dt.date, with_followers: bool, sleep_s: float,
-               api: Optional[Dict[str, int]] = None
+               api: Dict[str, int], with_articles: bool = True
                ) -> Tuple[List[ArticleTotalRow], List[UserSummaryRow], List[UserCumulateRow]]:
     """带指数退避的单日查询；非瞬时错误直接抛出，由调用方记为失败日。
 
@@ -112,17 +113,20 @@ def _query_day(client, d: dt.date, with_followers: bool, sleep_s: float,
     避免多账号/多部署齐步重试；api 计数器记录真实接口调用次数（配额可观测）。
     """
     last_exc: Optional[Exception] = None
-    for attempt in range(len(RETRY_BACKOFF) + 1):
+    # 纯粉丝补查失败留到下次轮转，避免瞬时错误耗尽其他日期的接口配额。
+    backoff = RETRY_BACKOFF if with_articles else ()
+    for attempt in range(len(backoff) + 1):
         try:
-            if api is not None:
+            day_rows = []
+            if with_articles:
                 api["n"] += 1
-            day_rows = client.get_article_total_detail(d)
+                day_rows = client.get_article_total_detail(d)
             sum_rows: List[UserSummaryRow] = []
             cum_rows: List[UserCumulateRow] = []
             if with_followers:
-                if api is not None:
-                    api["n"] += 2
+                api["n"] += 1
                 sum_rows = list(client.get_user_summary(d))
+                api["n"] += 1
                 cum_rows = list(client.get_user_cumulate(d))
             if sleep_s:
                 time.sleep(sleep_s)
@@ -133,8 +137,8 @@ def _query_day(client, d: dt.date, with_followers: bool, sleep_s: float,
             last_exc = e
         except OSError as e:  # 自定义/测试客户端直接抛出的网络类异常
             last_exc = e
-        if attempt < len(RETRY_BACKOFF):
-            base = RETRY_BACKOFF[attempt]
+        if attempt < len(backoff):
+            base = backoff[attempt]
             if base:
                 time.sleep(base * (1 + random.random()))
     raise last_exc if last_exc else APIError("未知同步错误")  # pragma: no cover
@@ -183,40 +187,25 @@ def _ingest_stat(s: Session, art: Article, detail, now: dt.datetime) -> None:
     st.raw_json = detail.model_dump_json()       # P0-4：原始响应留档
 
 
-def _ingest_shard(s: Session, account_id: int, art: Article, row: ArticleTotalRow,
-                  any_delay: bool, now: dt.datetime) -> SyncShard:
-    """发表日分片水位（v0.5.1 / P1-1）：窗口走完 **且** 无延迟 → complete；有延迟 → 保持 open 待重查。
-
-    attempts 不在这里累加（一天可能有多篇文章），由调用方按天统一 +1。
-    """
-    shard = s.query(SyncShard).filter_by(account_id=account_id,
-                                         publish_date=row.ref_date).first()
-    if shard is None:
-        shard = SyncShard(account_id=account_id, publish_date=row.ref_date)
-        s.add(shard)
-    last_sd = s.query(ArticleStat.stat_date).filter_by(article_id=art.id) \
-               .order_by(ArticleStat.stat_date.desc()).first()
-    if last_sd and (shard.last_stat_date is None or last_sd[0] > shard.last_stat_date):
-        shard.last_stat_date = last_sd[0]
-    covered_days = ((shard.last_stat_date or row.ref_date) - row.ref_date).days + 1
-    shard.complete = covered_days >= STAT_WINDOW_DAYS and not any_delay
-    shard.delayed = (not shard.complete) and bool(any_delay)
-    shard.updated_at = now
-    return shard
-
-
-def _ingest_empty_day_shard(s: Session, account_id: int, d: dt.date, hard_end: dt.date,
-                            now: dt.datetime) -> SyncShard:
-    """P0-4：无文章日也落分片。宽限期（EMPTY_DAY_GRACE_DAYS）内保持 open 以防官方索引延迟，
-    之后 complete，不再每轮重查。"""
+def _ingest_shard(s: Session, account_id: int, d: dt.date, hard_end: dt.date,
+                  now: dt.datetime) -> SyncShard:
+    """按已入库的全部文章归并，部分响应或无快照的文章不能提前关闭分片。"""
     shard = s.query(SyncShard).filter_by(account_id=account_id, publish_date=d).first()
     if shard is None:
         shard = SyncShard(account_id=account_id, publish_date=d)
         s.add(shard)
-    if shard.last_stat_date is None:
-        shard.n_articles = 0
-        shard.complete = (hard_end - d).days >= EMPTY_DAY_GRACE_DAYS
-        shard.delayed = False
+    articles = (s.query(func.max(ArticleStat.stat_date),
+                        func.max(case((ArticleStat.is_delay.is_(True), 1), else_=0)))
+                .select_from(Article).outerjoin(ArticleStat, ArticleStat.article_id == Article.id)
+                .filter(Article.account_id == account_id, Article.publish_date == d)
+                .group_by(Article.id).all())
+    shard.n_articles = len(articles)
+    shard.last_stat_date = max((last for last, _ in articles if last), default=None)
+    shard.delayed = any(delay for _, delay in articles)
+    last_needed = d + dt.timedelta(days=STAT_WINDOW_DAYS - 1)
+    shard.complete = (not shard.delayed and all(last and last >= last_needed for last, _ in articles)
+                      if articles else (hard_end - d).days >= EMPTY_DAY_GRACE_DAYS)
+    shard.attempts = (shard.attempts or 0) + 1
     shard.last_error = ""
     shard.updated_at = now
     return shard
@@ -283,6 +272,7 @@ def _classify_articles_llm(s: Session, acc: Account, articles: List[Article],
     - 新类别须 2-12 字且非空，入审计日志（audit.log 的 llm-new-category）；
     - max_batches 限制单次流水线的 LLM 请求次数（防止历史批量失控）。
     """
+    mpan_llm.configure(conf_llm or {"enabled": False})
     existing = _existing_categories(s)
     stats.setdefault("classified_llm", 0)
     batches = [articles[i:i + 20] for i in range(0, len(articles), 20)][:max_batches]
@@ -406,7 +396,7 @@ def run_body_pipeline(s: Session, acc: Account, mock: bool, limit: int) -> dict:
                      .order_by(Article.publish_date.desc())
                      .all())
     if uncategorized:
-        conf_llm = load_config().get("llm", {}) or {}
+        conf_llm = conf.get("llm", {}) or {}
         if conf_llm.get("enabled") and conf_llm.get("api_key"):
             _classify_articles_llm(s, acc, uncategorized, conf_llm, stats,
                                    max_batches=max(1, limit // 20 + 1))
@@ -427,6 +417,32 @@ def reset_dead_letters(s: Session, account_id: int) -> int:
 
 
 # ---------------------------------------------------------------- 主流程
+def _plan_follower_backfill(s: Session, account_id: int, end: dt.date,
+                            article_days: set[dt.date]) -> List[dt.date]:
+    """缺失和延迟共用轮转额度。游标记录已分配的批次，不是完成水位。"""
+    has_fans = (s.query(DailyAccount.id)
+                .filter(DailyAccount.account_id == account_id,
+                        DailyAccount.ref_date == SyncShard.publish_date).exists())
+    missing = (s.query(SyncShard.publish_date.label("day"))
+               .filter(SyncShard.account_id == account_id, SyncShard.complete.is_(True), ~has_fans))
+    delayed = (s.query(DailyAccount.ref_date.label("day"))
+               .filter(DailyAccount.account_id == account_id, DailyAccount.is_delay.is_(True),
+                       DailyAccount.ingested_at < dt.datetime.combine(dt.date.today(), dt.time.min)))
+    candidates = missing.union(delayed).subquery()
+    day = candidates.c.day
+    query = s.query(day).filter(day <= end, day.notin_(article_days))
+    cursor = s.query(SyncState).filter_by(account_id=account_id, kind="fan_backfill_cursor").one_or_none()
+    if cursor is not None:
+        query = query.order_by(case((day > cursor.last_date, 0), else_=1))
+    batch = [d for d, in query.order_by(day).limit(FOLLOWER_BACKFILL_DAYS)]
+    if batch:
+        if cursor is None:
+            cursor = SyncState(account_id=account_id, kind="fan_backfill_cursor")
+            s.add(cursor)
+        cursor.last_date = batch[-1]
+    return batch
+
+
 def sync_account(acc: Account, client, start: Optional[dt.date] = None,
                  end: Optional[dt.date] = None, trigger: str = "cron",
                  with_followers: bool = True, run_bodies: Optional[bool] = None,
@@ -474,8 +490,7 @@ def sync_account(acc: Account, client, start: Optional[dt.date] = None,
         # 计划：缺口自动计算（P0-3）——从未同步过的日期 + 未完成分片的日期；
         # 起点向前扩展到最早的未完成分片，断更后的真空缺一并补上；单轮上限 500 天。
         # v0.5.1（P0-1）：plan_days 即完整计划，同一日期只出现一次。
-        from sqlalchemy import func as _func
-        oldest_open = (s.query(_func.min(SyncShard.publish_date))
+        oldest_open = (s.query(func.min(SyncShard.publish_date))
                        .filter(SyncShard.account_id == acc.id,
                                SyncShard.complete == False)  # noqa: E712
                        .scalar())
@@ -489,6 +504,9 @@ def sync_account(acc: Account, client, start: Optional[dt.date] = None,
             if shard is None or not shard.complete:
                 plan_days.append(d)
             d += dt.timedelta(days=1)
+        article_days = set(plan_days)
+        if with_followers:
+            plan_days = sorted(plan_days + _plan_follower_backfill(s, acc.id, end, article_days))
         backfill_days = [x for x in plan_days if x < start]
         run = s.get(SyncRun, run_id)
         run.days = len(plan_days)                      # P1-3：记实际计划天数
@@ -502,20 +520,19 @@ def sync_account(acc: Account, client, start: Optional[dt.date] = None,
 
         for d in plan_days:
             try:
-                day_rows, sum_rows, cum_rows = _query_day(client, d, with_followers, sleep_s, api)
+                day_rows, sum_rows, cum_rows = _query_day(client, d, with_followers, sleep_s, api,
+                                                          with_articles=d in article_days)
             except APIError as e:
                 failed_days.append((d, f"errcode={e.errcode} {str(e)[:120]}"))
-                _mark_day_failed(s, acc.id, d, str(e))
+                if d in article_days:
+                    _mark_day_failed(s, acc.id, d, str(e))
                 continue
             except Exception as e:  # 网络等异常同样不推进水位
                 failed_days.append((d, str(e)[:160]))
-                _mark_day_failed(s, acc.id, d, str(e))
+                if d in article_days:
+                    _mark_day_failed(s, acc.id, d, str(e))
                 continue
-            day_delayed = False
-            touched: Dict[dt.date, SyncShard] = {}
             with s.begin_nested():
-                if not day_rows:
-                    touched[d] = _ingest_empty_day_shard(s, acc.id, d, hard_end, now)
                 for row in day_rows:
                     art = _upsert_article(s, acc.id, row)
                     if row.body_text and not art.body_text:
@@ -523,43 +540,17 @@ def sync_account(acc: Account, client, start: Optional[dt.date] = None,
                     # Mock 契约行自带分类：仅首次入库时写入，不覆盖已有分类（重同步幂等）
                     if row.category and not art.category:
                         art.category, art.cat_source = row.category, "mock"
-                    any_delay = False
+                    s.flush()
                     for detail in row.detail_list:
                         _ingest_stat(s, art, detail, now)
-                        any_delay = any_delay or bool(detail.is_delay)
-                    touched[row.ref_date] = _ingest_shard(s, acc.id, art, row, any_delay, now)
-                    touched[row.ref_date].n_articles = len(day_rows)
                     done_articles += 1
-                    day_delayed = day_delayed or any_delay
+                if d in article_days:
+                    for pub_date in {d} | {row.ref_date for row in day_rows}:
+                        if _ingest_shard(s, acc.id, pub_date, hard_end, now).delayed:
+                            delayed_days.append(pub_date)
                 if with_followers:
                     _ingest_followers(s, acc.id, d, sum_rows, cum_rows, now)
-                for shard in touched.values():          # P1-3：attempts 按天计
-                    shard.attempts += 1
-                    shard.last_error = ""
             s.commit()  # P1-9：按日事务，断点可续
-            if day_delayed:
-                delayed_days.append(d)
-
-        # 延迟粉丝日重查（每自然日最多一次）
-        if with_followers:
-            today0 = dt.datetime.combine(dt.date.today(), dt.time.min)
-            delayed_fan_days = (s.query(DailyAccount)
-                                .filter(DailyAccount.account_id == acc.id,
-                                        DailyAccount.is_delay == True,  # noqa: E712
-                                        DailyAccount.ingested_at < today0)
-                                .order_by(DailyAccount.ref_date.desc())
-                                .limit(10).all())
-            for da in delayed_fan_days:
-                d = da.ref_date
-                try:
-                    api["n"] += 2
-                    _sum = list(client.get_user_summary(d))
-                    _cum = list(client.get_user_cumulate(d))
-                except Exception:
-                    continue
-                with s.begin_nested():
-                    _ingest_followers(s, acc.id, d, _sum, _cum, dt.datetime.now())
-                s.commit()
 
         # 正文与分类阶段（失败不回滚统计）
         body_stats = {"fetched": 0, "failed": 0, "dead": 0, "classified": 0}
