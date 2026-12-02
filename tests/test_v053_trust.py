@@ -212,6 +212,37 @@ def test_damaged_key_fails_closed():
     assert path.read_bytes() == b""
 
 
+def test_wide_key_mode_is_tightened_in_place():
+    first = tk()
+    data = Path(os.environ["MPAN_ROOT"]) / "data"
+    raw = {n: (data / n).read_bytes() for n in ("trust.key", "admin.key")}
+    for n in raw:
+        (data / n).chmod(0o644)  # 模拟手工 cp 丢了模式位
+    again = tk()
+    for n, key in raw.items():
+        assert (data / n).stat().st_mode & 0o777 == 0o600
+        assert (data / n).read_bytes() == key  # 密钥值不变 → 已签发令牌不失效
+    assert again.key == first.key and again.admin_key == first.admin_key
+
+
+def test_key_mode_ignored_by_filesystem_warns_and_continues(capsys, monkeypatch):
+    # 模拟不保存权限位的卷（NTFS/exFAT/CIFS/FUSE）：chmod 无效、fstat 始终带 group/other 位
+    first = tk()
+    real_fstat = os.fstat
+
+    def wide_fstat(fd):
+        r = real_fstat(fd)
+        return os.stat_result((r.st_mode | 0o044, r.st_ino, r.st_dev, r.st_nlink, r.st_uid, r.st_gid,
+                               r.st_size, r.st_atime, r.st_mtime, r.st_ctime))
+
+    monkeypatch.setattr(os, "fchmod", lambda fd, mode: None)
+    monkeypatch.setattr(os, "fstat", wide_fstat)
+    again = tk()
+    assert again.key == first.key and again.admin_key == first.admin_key
+    err = capsys.readouterr().err
+    assert "无法收紧为 0600" in err and "trust.key" in err and "admin.key" in err
+
+
 @pytest.mark.parametrize("lvl,days", [(0, 0), (1, 3), (2, 30)])
 def test_durations_table(lvl, days):
     from mpan.security import TRUST_DURATIONS

@@ -14,6 +14,7 @@ import json
 import os
 import secrets
 import stat
+import sys
 import tempfile
 import time
 from typing import Dict, List, Optional, Tuple
@@ -124,14 +125,31 @@ def _server_key(name: str) -> bytes:
             tmp.write(secrets.token_bytes(32))
             tmp.flush()
             os.fsync(tmp.fileno())
+            os.chmod(tmp.name, 0o600)  # 显式收紧：不依赖 tempfile 默认模式与 umask
             try:
                 os.link(tmp.name, path)
             except FileExistsError:
                 pass
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src:
-        mode = os.fstat(src.fileno()).st_mode
-        if not stat.S_ISREG(mode) or mode & 0o077:
+        fd = src.fileno()
+        mode = os.fstat(fd).st_mode
+        if not stat.S_ISREG(mode):
             raise ValueError(f"{name}: expected a private regular file (0600)")
+        if mode & 0o077:
+            # 权限过宽（手工 cp 丢模式、挂载卷 ACL 等）：就地收紧，不改密钥值、不吊销已签发令牌。
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            mode = os.fstat(fd).st_mode
+            if mode & 0o077:
+                # 卷不保存权限位（NTFS/exFAT/CIFS/FUSE 等）：此处本无保密可言，拒绝启动只会让实例
+                # 瘫痪，而同一卷上的 settings.json 早已同样暴露。记录警告后继续，由运维决定是否迁回本地文件系统。
+                print(
+                    f"[security] 警告：{path} 权限 {stat.S_IMODE(mode):04o}，无法收紧为 0600"
+                    "（文件系统不支持权限位？）。密钥照常使用；建议将 data 目录迁回本地文件系统。",
+                    file=sys.stderr,
+                )
         key = src.read(33)
     if len(key) != 32:
         raise ValueError(f"{name}: invalid signing key")
