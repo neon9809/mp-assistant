@@ -93,7 +93,7 @@ st.markdown("""<style>
 section[data-testid="stSidebar"]{display:none;}
 [data-testid="stHeader"]{display:none;}
 [data-testid="stAppViewContainer"] > section[data-testid="stMain"] > div{padding-top:0;}
-[data-testid="stMainBlockContainer"]{padding-top:12px;}
+[data-testid="stMainBlockContainer"]{padding-top:0;}
 /* 指标卡片 */
 [data-testid="stMetric"]{background:#FFFFFF;border:1px solid #E3EAF3;border-radius:14px;
  padding:16px 20px;box-shadow:0 1px 3px rgba(24,43,73,.06);}
@@ -107,11 +107,27 @@ section[data-testid="stSidebar"]{display:none;}
 .brand-name{font-size:21px;font-weight:800;color:#12294E;line-height:1.15;}
 .brand-sub{font-size:12px;color:#7A89A0;}
 @media (max-width:900px){.brand-sub{display:none;}.brand-name{font-size:18px;}.brand-logo{width:34px;height:34px;font-size:16px;}}
-/* 真正的 banner 卡片 */
+/* 品牌横幅：与屏幕等宽、吸附顶部（v0.1.11）。Streamlit 在 columns 外套了一层 stLayoutWrapper
+   （高度只有 banner 自身），sticky 会被困在里面，必须 display:contents 让它的盒子消失；
+   页边距 ≥864px 为 80px、<864px 为 16px（断点实测），用负外边距抵消、宽度显式加回。 */
+div[data-testid="stLayoutWrapper"]:has(.brand-bar){display:contents;}
 .stHorizontalBlock:has(.brand-bar){
  align-items:center !important;
- background:#FFFFFF;border:1px solid #E3EAF3;border-radius:14px;
- box-shadow:0 1px 3px rgba(24,43,73,.06);padding:12px 18px;gap:1.2rem;margin-bottom:14px;}
+ position:sticky;top:0;z-index:100;
+ width:calc(100% + 160px);max-width:none;
+ margin:0 -80px 14px;padding:10px 80px;gap:1.2rem;
+ background:rgba(255,255,255,.94);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);
+ border:0;border-bottom:1px solid #E3EAF3;border-radius:0;
+ box-shadow:0 2px 10px rgba(24,43,73,.05);}
+@media (max-width:863px){
+ .stHorizontalBlock:has(.brand-bar){width:calc(100% + 32px);margin:0 -16px 14px;padding:8px 16px;}}
+/* 隐藏的信任令牌组件（1px iframe）与纯样式块不能占位（主块是 gap:16px 的 flex 列，0 高也会撑出间隙），
+   脱离文档流后 banner 才能贴顶 */
+[data-testid="stElementContainer"]:has(iframe[src*="trust_store"]),
+[data-testid="stElementContainer"]:has([data-testid="stMarkdownContainer"] > style:only-child){
+ position:absolute !important;top:0;left:0;width:1px;height:1px !important;margin:0 !important;padding:0 !important;overflow:hidden;}
+[data-testid="stElementContainer"]:has(iframe[src*="trust_store"]) > div{
+ height:1px !important;margin:0 !important;padding:0 !important;}
 .stHorizontalBlock:has(.brand-bar) [data-testid="stWidgetLabel"] p{
  font-size:12px;color:#5B6B84;font-weight:600;margin-bottom:2px;}
 /* 横幅选项卡 */
