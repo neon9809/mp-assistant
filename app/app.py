@@ -48,6 +48,7 @@ from data_access import (  # noqa: E402
     topic_board_ids,
     topic_boards,
 )
+from rank_boards import full_board_button, full_board_df, safe_filename  # noqa: E402
 from ui_charts import (  # noqa: E402
     area_monthly_reads,
     donut,
@@ -202,9 +203,6 @@ def render_rank_views(df: pd.DataFrame, acc_id: int, label: str,
 
     def render_channel(name, scene):
         key = "总阅读人数" if scene is None else scene
-        top = df.sort_values(key, ascending=False).head(10)
-        st.caption(f"按「{key}」排序 · 内容队列口径（每篇最新快照） · Top10；"
-                   "「成熟」=30 天窗口走完（终值），「增长中」数值会继续上涨")
         cols: list = []
         for c in (["标题", "发布日期", "分类", key, "完读率%", "最新统计日", "文章年龄", "成熟度"]
                   + list(SCENES)):
@@ -214,16 +212,21 @@ def render_rank_views(df: pd.DataFrame, acc_id: int, label: str,
         for c in [key, "文章年龄"] + list(SCENES):
             if c not in num_cols:
                 num_cols.append(c)
-        st.dataframe(
-            top[cols], width="stretch", hide_index=True,
-            column_config={
-                "发布日期": st.column_config.DateColumn("发布日期"),
-                "最新统计日": st.column_config.DateColumn("最新统计日"),
-                **{c: st.column_config.NumberColumn(c, format="%,d") for c in num_cols},
-                "完读率%": st.column_config.ProgressColumn(
-                    "完读率", min_value=0, max_value=100, format="%.1f%%"),
-            },
-        )
+        column_config = {
+            "发布日期": st.column_config.DateColumn("发布日期"),
+            "最新统计日": st.column_config.DateColumn("最新统计日"),
+            **{c: st.column_config.NumberColumn(c, format="%,d") for c in num_cols},
+            "完读率%": st.column_config.ProgressColumn(
+                "完读率", min_value=0, max_value=100, format="%.1f%%"),
+        }
+        top = df.sort_values(key, ascending=False).head(10)
+        full = full_board_df(df, key, cols)
+        st.caption(f"按「{key}」排序 · 内容队列口径（每篇最新快照） · Top10；"
+                   "「成熟」=30 天窗口走完（终值），「增长中」数值会继续上涨")
+        st.dataframe(top[cols], width="stretch", hide_index=True, column_config=column_config)
+        full_board_button(full, f"{label} · {name} · 按「{key}」排序 · 内容队列口径（每篇最新快照）",
+                          column_config, key=f"full_{name}_{acc_id}_{label}",
+                          csv_name=f"榜单_{name}_{safe_filename(label)}.csv")
         st.plotly_chart(scene_stack_bar(top))
         if name == "总榜" and conf_llm_enabled():
             summary_key = ("board_summary", acc_id, label, tuple(top["msgid"]))
@@ -248,7 +251,8 @@ def render_rank_views(df: pd.DataFrame, acc_id: int, label: str,
         days = 1 if win == "近 1 天" else 7
         s = session()
         try:
-            gb = growth_board(s, acc_id, days=days, only_article_ids=only_ids)
+            gb_full = growth_board(s, acc_id, days=days, only_article_ids=only_ids, top_n=10 ** 6)
+            gb = gb_full.head(10).reset_index(drop=True)
             lc = lifecycle_curve(s, acc_id, only_article_ids=only_ids)
             el = early_lifecycle(s, acc_id, only_article_ids=only_ids)
         finally:
@@ -258,17 +262,18 @@ def render_rank_views(df: pd.DataFrame, acc_id: int, label: str,
             st.info("增量数据还在积累：同步会把每篇推文发表后 30 天的逐日快照落库，"
                     "攒够两天后这里就能看谁还在涨。")
         else:
-            st.dataframe(
-                gb, width="stretch", hide_index=True,
-                column_config={
-                    "发布日期": st.column_config.DateColumn("发布日期"),
-                    "统计日": st.column_config.DateColumn("统计日"),
-                    "当前阅读": st.column_config.NumberColumn(format="%,d"),
-                    "增量": st.column_config.NumberColumn(format="+%,d"),
-                    "涨幅%": st.column_config.NumberColumn(format="%.1f%%"),
-                    "距发布天数": st.column_config.NumberColumn("发布天数"),
-                },
-            )
+            gb_config = {
+                "发布日期": st.column_config.DateColumn("发布日期"),
+                "统计日": st.column_config.DateColumn("统计日"),
+                "当前阅读": st.column_config.NumberColumn(format="%,d"),
+                "增量": st.column_config.NumberColumn(format="+%,d"),
+                "涨幅%": st.column_config.NumberColumn(format="%.1f%%"),
+                "距发布天数": st.column_config.NumberColumn("发布天数"),
+            }
+            st.dataframe(gb, width="stretch", hide_index=True, column_config=gb_config)
+            full_board_button(gb_full, f"{label} · 增量榜 · {win} · 最新快照 − {days} 天前快照",
+                              gb_config, key=f"full_增量榜_{days}_{acc_id}_{label}",
+                              csv_name=f"榜单_增量榜_{win}_{safe_filename(label)}.csv")
         st.subheader("推送传播生命周期（近 45 天发布 · 只用成熟文章 · 占 D30 终值比例）")
         st.caption(CALIBER_D30_NOTE)
         if lc.empty:
@@ -288,17 +293,19 @@ def render_rank_views(df: pd.DataFrame, acc_id: int, label: str,
                               help="避免低阅读量文章刷高完读率")
         pool = df[df["总阅读人数"] >= min_reads]
         st.caption(f"门槛 {min_reads:,} 以上共 {len(pool)} 篇（榜单共 {len(df)} 篇）")
-        top = pool.sort_values("完读率%", ascending=False).head(10)
-        st.dataframe(
-            top[["标题", "发布日期", "分类", "总阅读人数", "成熟度", "完读率%"]],
-            width="stretch", hide_index=True,
-            column_config={
-                "发布日期": st.column_config.DateColumn("发布日期"),
-                "总阅读人数": st.column_config.NumberColumn(format="%,d"),
-                "完读率%": st.column_config.ProgressColumn(
-                    "完读率", min_value=0, max_value=100, format="%.1f%%"),
-            },
-        )
+        fr_cols = ["标题", "发布日期", "分类", "总阅读人数", "成熟度", "完读率%"]
+        full = full_board_df(pool, "完读率%", fr_cols)
+        top = full.head(10)
+        fr_config = {
+            "发布日期": st.column_config.DateColumn("发布日期"),
+            "总阅读人数": st.column_config.NumberColumn(format="%,d"),
+            "完读率%": st.column_config.ProgressColumn(
+                "完读率", min_value=0, max_value=100, format="%.1f%%"),
+        }
+        st.dataframe(top, width="stretch", hide_index=True, column_config=fr_config)
+        full_board_button(full, f"{label} · 完读率 · 总阅读人数 ≥ {min_reads:,} · 门槛内共 {len(full)} 篇",
+                          fr_config, key=f"full_完读率_{acc_id}_{label}",
+                          csv_name=f"榜单_完读率_{safe_filename(label)}.csv")
         st.subheader("各分类平均完读率（按阅读人数加权）")
         if pool.empty:
             st.info("当前门槛下没有文章，请调低门槛。")
