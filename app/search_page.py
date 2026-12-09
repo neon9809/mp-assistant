@@ -148,6 +148,12 @@ def render_search_page(acc_id: int, categories: List[str]) -> None:
         st.caption("设好条件后点「搜索」。")
         return
 
+    # 复审 P2-6：条件变更（含胶囊增删）后翻页 offset 归零，避免在第 3 页看新结果
+    fingerprint = (tuple(terms), mode, sort, content, category,
+                   str(date_from), str(date_to))
+    if st.session_state.get("search_fingerprint") != fingerprint:
+        st.session_state["search_fingerprint"] = fingerprint
+        st.session_state["search_offset"] = 0
     offset = int(st.session_state.get("search_offset", 0))
     limit = PAGE_SIZE if content == "full" else 50
     try:
