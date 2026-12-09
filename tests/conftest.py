@@ -22,8 +22,9 @@ def _tmp_env(tmp_path, monkeypatch):
     (root / "config.toml").write_text(
         '[app]\ndb_url = "unused"\n\n[[accounts]]\nname = "测试号"\nappid = ""\nsecret = ""\nmock = true\n',
         encoding="utf-8")
-    from mpan.db import reset_engine
+    from mpan.db import reset_engine, reset_ro_engine
     reset_engine()
+    reset_ro_engine()
     # v0.5.1：瞬时错误退避在测试里归零（否则 errcode=-1/-2 的用例真实 sleep 14s×天數）
     monkeypatch.setattr("mpan.ingest.RETRY_BACKOFF", (0, 0, 0))
     try:  # streamlit 的进程级缓存跨用例共享，必须清掉
@@ -33,8 +34,9 @@ def _tmp_env(tmp_path, monkeypatch):
     except Exception:
         pass
     yield
-    from mpan.db import reset_engine
+    from mpan.db import reset_engine, reset_ro_engine
     reset_engine()
+    reset_ro_engine()
 
 
 @pytest.fixture()

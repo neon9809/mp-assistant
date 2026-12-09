@@ -23,10 +23,12 @@ dependencies = [
     "argon2-cffi>=23.1",       # P1-11：口令哈希
     "apscheduler>=3.10,<4",    # P1-9：每日 worker
     "alembic>=1.13",           # P2-2：数据库迁移（v0.5.1 补声明）
+    "fastapi>=0.110",          # v0.1.12：检索 API 服务
+    "uvicorn[standard]>=0.29", # v0.1.12：检索 API 服务（单 worker）
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.6"]
+dev = ["pytest>=8", "ruff>=0.6", "httpx>=0.27"]  # httpx：fastapi TestClient 依赖
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

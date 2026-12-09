@@ -260,6 +260,21 @@ class ApiKeyAccount(Base):
     __table_args__ = (UniqueConstraint("api_key_id", "account_id", name="uq_api_key_account"),)
 
 
+class ApiAudit(Base):
+    """API 调用审计（v0.1.12）：按 (key_id, 自然小时) 聚合。
+
+    只记调用量与 full 篇数，绝不记搜索关键词（定稿 §7.5）；不关联外键——
+    吊销/删 Key 后历史审计仍保留。进程内存缓冲、批量 upsert。
+    """
+    __tablename__ = "api_audit"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    key_id: Mapped[str] = mapped_column(String(16), index=True)
+    hour: Mapped[str] = mapped_column(String(13))       # "YYYY-MM-DD HH:00"
+    calls: Mapped[int] = mapped_column(Integer, default=0)
+    full_articles: Mapped[int] = mapped_column(Integer, default=0)
+    __table_args__ = (UniqueConstraint("key_id", "hour", name="uq_api_audit"),)
+
+
 def create_topic_board(name: str, account_id: int) -> TopicBoard:
     """创建专题榜单；同账号重名抛 ValueError。"""
     init_db()
@@ -423,6 +438,35 @@ def reset_engine() -> None:
 def session():
     get_engine()
     return _SessionFactory()
+
+
+_engine_ro = None
+_SessionFactory_ro = None
+
+
+def session_ro():
+    """API 检索专用只读会话（v0.1.12）：URI mode=ro 从根上杜绝误写业务表。
+
+    busy timeout 走 sqlite3 connect timeout（等价 PRAGMA busy_timeout，5s）。
+    :memory: 库（部分测试）无法只读打开，回落普通引擎。
+    """
+    global _engine_ro, _SessionFactory_ro
+    if _engine_ro is None:
+        from sqlalchemy.engine import make_url
+        database = make_url(_engine_url()).database
+        if not database or ":memory:" in database:
+            return session()
+        _engine_ro = create_engine(
+            f"sqlite:///file:{database}?mode=ro&uri=true", future=True,
+            connect_args={"uri": True, "timeout": 5.0})
+        _SessionFactory_ro = sessionmaker(bind=_engine_ro, expire_on_commit=False)
+    return _SessionFactory_ro()
+
+
+def reset_ro_engine() -> None:
+    """测试/换库用：丢弃只读引擎缓存。"""
+    global _engine_ro, _SessionFactory_ro
+    _engine_ro, _SessionFactory_ro = None, None
 
 
 def _add_missing_columns(engine) -> list:

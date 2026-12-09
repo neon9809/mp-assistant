@@ -9,3 +9,4 @@ services:
     build: !reset null
   app: *release
   worker: *release
+  api: *release

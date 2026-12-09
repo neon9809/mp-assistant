@@ -135,8 +135,12 @@ def search(
     snippet_chars: int = 40,
     limit: int = 20,
     offset: int = 0,
+    session_factory=None,
 ) -> Dict[str, Any]:
-    """返回 {"total", "items", "matched_terms"}。空词表/空账号集返回空结果。"""
+    """返回 {"total", "items", "matched_terms"}。空词表/空账号集返回空结果。
+
+    session_factory：API 服务传 mpan.db.session_ro（只读连接）；缺省用默认会话。
+    """
     if mode not in MODES:
         raise ValueError(f"mode 必须是 {MODES}")
     if sort not in SORTS:
@@ -150,7 +154,7 @@ def search(
     if not terms or not account_ids:
         return {"total": 0, "items": [], "matched_terms": {}}
 
-    s = session()
+    s = (session_factory or session)()
     try:
         base = s.query(Article).filter(Article.account_id.in_(account_ids))
         if category:

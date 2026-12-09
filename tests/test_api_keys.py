@@ -68,7 +68,7 @@ def test_alembic_and_create_all_produce_identical_schema(tmp_path, monkeypatch):
         con = sqlite3.connect(str(path))
         try:
             out = {}
-            for table in ("api_keys", "api_key_accounts"):
+            for table in ("api_keys", "api_key_accounts", "api_audit"):
                 out[table] = {
                     "cols": [(r[1], r[2].upper(), bool(r[3]), r[4], r[5])
                              for r in con.execute(f"PRAGMA table_info({table})")],

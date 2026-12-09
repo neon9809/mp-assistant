@@ -19,7 +19,7 @@ import secrets
 import time
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from .db import Account, ApiKey, ApiKeyAccount, init_db, session
+from .db import Account, ApiAudit, ApiKey, ApiKeyAccount, init_db, session
 from .security import _server_key
 
 TOKEN_PREFIX = "mpa_"
@@ -186,6 +186,89 @@ class UsageBuffer:
             raise
         finally:
             s.close()
+
+
+def _hour_key(now: Optional[dt.datetime] = None) -> str:
+    """自然小时聚合键："YYYY-MM-DD HH:00"。"""
+    t = now or dt.datetime.now()
+    return t.strftime("%Y-%m-%d %H:00")
+
+
+class AuditBuffer:
+    """(key_id, 自然小时) → (调用数, full 篇数) 的内存聚合，批量 upsert。
+
+    不记录搜索词；吊销/删 Key 后历史行保留（无外键）。
+    """
+
+    def __init__(self):
+        self._pending: Dict[Tuple[str, str], List[int]] = {}
+
+    def record(self, key_id: str, full_articles: int = 0,
+               now: Optional[dt.datetime] = None) -> None:
+        slot = self._pending.setdefault((key_id, _hour_key(now)), [0, 0])
+        slot[0] += 1
+        slot[1] += int(full_articles)
+
+    def __len__(self) -> int:
+        return len(self._pending)
+
+    def flush(self) -> int:
+        if not self._pending:
+            return 0
+        pending, self._pending = self._pending, {}
+        s = session()
+        try:
+            for (key_id, hour), (calls, fulls) in pending.items():
+                row = s.query(ApiAudit).filter_by(key_id=key_id, hour=hour).first()
+                if row is None:
+                    row = ApiAudit(key_id=key_id, hour=hour, calls=calls,
+                                   full_articles=fulls)
+                    s.add(row)
+                else:
+                    row.calls += calls
+                    row.full_articles += fulls
+            s.commit()
+            return len(pending)
+        except Exception:
+            self._pending = pending
+            raise
+        finally:
+            s.close()
+
+
+class StatsFlusher:
+    """后台线程：每 interval_s 把 UsageBuffer/AuditBuffer 批量落库。
+
+    单 worker 设计（定稿 §7.2）：多进程会导致内存限流与统计各自为政。
+    """
+
+    def __init__(self, usage: UsageBuffer, audit: AuditBuffer, interval_s: float = 30.0):
+        self.usage = usage
+        self.audit = audit
+        self.interval_s = float(interval_s)
+        self._stop = None
+
+    def start(self):
+        import threading
+        self._stop = threading.Event()
+        t = threading.Thread(target=self._loop, daemon=True, name="mpan-api-flush")
+        t.start()
+        return t
+
+    def stop(self, timeout: float = 5.0):
+        if self._stop is not None:
+            self._stop.set()
+        self.flush_now()                      # 关停前清空缓冲，不丢统计
+
+    def _loop(self):
+        while not self._stop.wait(self.interval_s):
+            try:
+                self.flush_now()
+            except Exception:
+                continue                      # 单次失败不致死；缓冲已回滚重试
+
+    def flush_now(self) -> Tuple[int, int]:
+        return self.usage.flush(), self.audit.flush()
 
 
 # ---------------------------------------------------------------- 全局配置与面板取数

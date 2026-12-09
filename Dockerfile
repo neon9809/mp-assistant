@@ -33,6 +33,7 @@ RUN chmod +x /entrypoint.sh && mkdir -p /app/data
 VOLUME ["/app/data"]
 
 EXPOSE 8501
+EXPOSE 8502
 
 # 默认起看板；worker / migrate 服务用 command 覆盖
 ENTRYPOINT ["/entrypoint.sh"]
