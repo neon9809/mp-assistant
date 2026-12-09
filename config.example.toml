@@ -37,7 +37,7 @@ debug_noauth = false        # MPAN_NOAUTH=1 后门开关：必须显式 true 才
 # 哪些页面需要验证才可见。
 # 不写或写全 = 整站登录门（与 v0.5 一致）；只写部分 = 其他页面无需登录即可看，受保护页面显示验证卡。
 # 也可以在管理面板「安全」页勾选，保存后写入 settings.json 并立即生效。
-totp_pages = ["总览", "榜单", "关键词", "选题助手", "专题榜单", "系统状态", "管理"]
+totp_pages = ["总览", "榜单", "关键词", "选题助手", "专题榜单", "检索", "系统状态", "管理"]
 
 # 首次在可信交互终端执行 python -m mpan.ingest admin-passwd（Compose：docker compose exec app python -m mpan.ingest admin-passwd）。
 # 不要在非 TTY 环境通过管道传入密码；已有管理员重复执行会重设密码。

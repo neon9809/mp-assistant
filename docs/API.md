@@ -1,11 +1,11 @@
-# 检索 API 调用文档（v0.1.12）
+# 检索 API 调用文档（v0.1.13）
 
 面向调用方（Agent、脚本、其他系统）的搜索接口完整说明。部署与运维见 `README.md`「检索 API」章节；本文只讲**怎么调**。
 
 - 基地址：`http://<部署机>:8502`
 - 版本前缀：`/api/v1`（行为变更会升版本号，不会原地破坏旧字段）
 - 传输：明文 HTTP（内网部署决策）；JSON 请求/响应，UTF-8
-- 鉴权：每个请求都要带 API Key（下述），无匿名访问
+- 鉴权：除 `GET /api/v1/health` 外，每个请求都要带 API Key（下述），检索接口无匿名访问
 
 ---
 
@@ -21,7 +21,7 @@ Authorization: Bearer mpa_xxxxxxxxxx_xxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
 - **不要**用 `?key=...` 传参——会被 400 拒绝，且 URL 会连着搜索词一起落进代理/访问日志。
 - Key 的「检索范围」决定能搜到哪些公众号的文章；范围由管理员在面板配置，调用方无法（也不需要）指定账号。
-- 连续鉴权失败会按来源 IP 限速（10 次/分，返回 429）；密码错误请检查 `Bearer ` 前缀（必须有一个空格）与完整令牌。
+- 连续鉴权失败按「来源 IP＋解析出的 key_id」组合限速（每个组合 10 次/分，返回 429）；这不是纯 IP 全局限速。认证失败时请检查 `Bearer ` 前缀（必须有一个空格）与完整令牌。
 
 ## 2. 接口
 
@@ -47,7 +47,7 @@ Authorization: Bearer mpa_xxxxxxxxxx_xxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
 ### `GET /api/v1/health`
 
-无需鉴权。返回 `{"status": "ok"}`，用于探活。
+无需鉴权。返回 `{"status": "ok"}`，只表示 HTTP 进程能够响应；它不查询数据库，不代表数据库可读、迁移完成或检索一定成功。Compose 的容器 healthcheck 也使用这一进程级探活。
 
 ## 3. 响应结构
 
@@ -80,8 +80,8 @@ Authorization: Bearer mpa_xxxxxxxxxx_xxxxxxxxxxxxxxxxxxxxxxxxxxxx
 | `category` | 分类（可能为空） |
 | `read_user` | 累计阅读人数；无阅读快照时为 `null` |
 | `account_id` / `account_name` | 所属公众号 |
-| `has_body` | 是否抓到了正文。**false 时 `body_text`/片段不代表文章内容为空**，配合 `fetch_status=failed` 理解 |
-| `fetch_status` | 正文抓取状态（`ok` / `failed` / …） |
+| `has_body` | 返回正文是否非空。**false 不代表原文章没有正文**，可能尚未抓取或抓取失败，需结合 `fetch_status` 判断 |
+| `fetch_status` | 正文抓取状态：空串表示尚未抓取，`ok` 表示成功，`failed` 表示失败；是否进入死信由管理面板另行列示 |
 | `score` | 相关度得分，**仅当次查询内排序有意义**，不要跨查询比较或落库 |
 | `snippet` 或 `body_text` | `content=snippet` 时为 `snippet`（`content=full` 时无此字段）；`full` 时为 `body_text` 完整正文 |
 | `highlights` | 命中位置，`[start, end)` 左闭右开、Unicode 字符下标、**相对 `snippet`**；`content=full` 时为 `[]` |
@@ -104,15 +104,18 @@ for s, e in sorted(hl, reverse=True):
 | 401 | `unauthorized` | Key 缺失/错误/已吊销 |
 | 403 | `scope_empty` | 该 Key 未配置检索范围（找管理员） |
 | 404 | `not_found` | 路径错误 |
-| 429 | `rate_limited` | 触发限流/配额，**带 `Retry-After` 秒数**，照它等 |
+| 405 | `method_not_allowed` | 路径存在但 HTTP 方法不支持 |
+| 429 | `rate_limited` | 触发认证失败限速、分钟限流或全文配额，**带 `Retry-After` 秒数**，照它等 |
 | 500 | `internal_error` | 服务端问题（可重试一次，仍失败找管理员） |
 
-两类 429（响应里 `error.message` 会区分）：
+检索成功路径有两类调用控制（响应里 `error.message` 会区分）；认证失败限速也可能返回 429：
 
-- **分钟限流**：默认 150 次/分钟/Key（面板可调）。snippet 与 full 都计。
+- **分钟限流**：默认 150 次/分钟/Key（面板可调）。snippet 与 full 都计，认证成功的请求进入滑动窗口。
 - **全文小时配额**：`content=full` 按自然小时累计返回篇数，默认 500 篇/小时（面板可调）；部分 Key 勾选了「不受限」则豁免。snippet 调用**不计**入此配额。配额触发时 `Retry-After` 是到下一个整点的秒数。
 
-**调用方义务**：收到 429 必须按 `Retry-After` 退避重试，不要立即打第二轮；批量任务请控制并发（单 worker 实测服务端可承 ~200–250 QPS，但正常使用远用不到）。
+全文配额采用“请求前预扣、完成后按实际返回篇数修正”的进程内控制，**不是严格的交付硬上限**：跨过阈值的最后一页可能超过配置值，并发请求也可能因预扣而暂时收到 429。它适合控制正常调用规模，不应被当作防批量抓取的强安全边界。
+
+**调用方义务**：收到 429 必须按 `Retry-After` 退避重试，不要立即打第二轮；批量任务请控制并发。仓库历史实测在 349 篇语料、单 worker 下约为 200–250 QPS，仅供容量量级参考，不构成不同机器与语料下的性能保证。
 
 ## 5. 调用示例
 
@@ -159,27 +162,30 @@ def search(terms, **params):
 data = search(["科研", "进展"])                     # AND，片段
 data = search(["新生入学"], content="full")         # 全文，单页 ≤20
 
-# 翻页取全量（snippet 每页 50 时）
+# 翻页取全量：按实际返回条数推进，兼容未来页宽调整
 items, offset = [], 0
 while True:
-    page = search(["科研"], limit=50, offset=offset)
-    items += page["items"]
-    offset += 50
-    if offset >= page["total"]:
+    page = search(["科研"], limit=100, offset=offset)
+    batch = page["items"]
+    items += batch
+    offset += len(batch)
+    if not batch or offset >= page["total"]:
         break
 ```
 
 ### Agent 使用建议
 
 1. **优先 `match=all`**；召回不足时再放宽到 `any`，并配合 `matched_terms` 检查是哪个词没贡献（贡献为 0 的词换成更常见的说法）。
-2. `any` 模式在中文常用词下召回极宽（两词实测命中 86% 全库），务必配合 `sort=relevance`（默认即是）并只取前几条。
+2. `any` 模式在中文常用词下可能召回很宽，务必配合 `sort=relevance`（默认即是）并只取前几条；实际召回率取决于当前语料。
 3. 要**完整正文**才用 `content=full`（计小时配额、单页 20）；做列表/筛选用默认 snippet 省配额。
-4. `has_body=false` 的文章拿不到正文（抓取失败），不要把它当「空文章」处理；确需全文时让管理员在面板重置抓取死信。
-5. 长任务把 Key 的调用量规划进小时配额：500 篇/小时 ≈ 每分钟 8 篇全文；不够找管理员调大或勾选免限。
+4. `has_body=false` 时不要把它当「空文章」处理；先看 `fetch_status` 区分尚未抓取与抓取失败。确需重抓时让管理员在面板检查失败队列或重置抓取死信。
+5. 长任务应按全文小时配额规划调用量，并保留跨阈值末页和并发预扣的余量；需要稳定大批取全文时，优先降低并发、按 429 退避，或找管理员调整配额／设置豁免。
 6. 搜索词来自用户输入时，注意服务端上限 10 词、单页上限，超出会 400——按报错 message 收敛参数重发即可。
 
 ## 6. 约定与变更
 
 - 接口前缀带 `/api/v1`；未来不兼容变更会升级为 `/api/v2` 并保留 v1 一段时间。
 - 新增响应字段视为兼容变更，调用方应忽略未知字段。
-- 单实例部署：限流与配额计数在服务进程内存中，服务重启即清零。
+- 单实例部署：分钟限流、认证失败限速与全文配额计数都在服务进程内存中，服务重启即清零；多 worker／多实例会各自计数，不能把配置值理解为全集群总限额。
+- API 调用统计按 `(key_id, 自然小时)` 聚合，记录次数和全文返回篇数，不记录搜索词；统计在内存中缓冲并定期批量写库，面板上的最近调用时间和次数可能略有延迟。
+- 默认 access log 关闭，避免含搜索词的 URL 落盘；如显式开启 `--access-log`，调用方仍不得用 URL 传 Key。
