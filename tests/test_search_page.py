@@ -22,9 +22,9 @@ def test_markdown_snippet_bolds_highlight_ranges():
 
 
 def test_markdown_snippet_multiple_ranges_and_no_overlap():
-    snippet = "甲北地乙科研丙北地丁"
+    snippet = "甲校园乙科研丙校园丁"
     out = markdown_snippet(snippet, [[1, 3], [4, 6], [7, 9]])
-    assert out == "甲**北地**乙**科研**丙**北地**丁"
+    assert out == "甲**校园**乙**科研**丙**校园**丁"
 
 
 def test_markdown_snippet_empty_highlights_returns_text():
@@ -47,7 +47,7 @@ def test_format_reads():
 def test_build_csv_contains_rows_and_utf8_bom():
 
     items = [{
-        "title": "北地科研成果", "url": "https://mp.weixin.qq.com/s/x",
+        "title": "校园科研成果", "url": "https://mp.weixin.qq.com/s/x",
         "publish_date": "2026-06-01", "category": "科研进展",
         "read_user": 12043, "has_body": True, "snippet": "…片段…",
     }]
@@ -56,7 +56,7 @@ def test_build_csv_contains_rows_and_utf8_bom():
     import pandas as pd
     df = pd.read_csv(io.BytesIO(build_csv(items)))
     assert len(df) == 1
-    assert df.iloc[0]["标题"] == "北地科研成果"
+    assert df.iloc[0]["标题"] == "校园科研成果"
     assert df.iloc[0]["链接"] == "https://mp.weixin.qq.com/s/x"
     assert df.iloc[0]["阅读"] == 12043
     assert pd.isna(df.iloc[0]["正文缺失"])          # 有正文 → 空单元格

@@ -55,17 +55,17 @@ def test_full_flow_reserves_before_minute_and_finalizes(account):
 
     init_db()
     with session() as s:
-        s.add(Article(account_id=account.id, msgid="seed-1", title="北地",
-                      body_text="北地正文", publish_date=dt.date(2026, 6, 1), url="u"))
+        s.add(Article(account_id=account.id, msgid="seed-1", title="校园",
+                      body_text="校园正文", publish_date=dt.date(2026, 6, 1), url="u"))
         s.commit()
     save_settings({"api": {"rate_limit_per_minute": 1, "full_hourly_quota": 500}})
     row, token = create_api_key("预扣退回", [account.id])
     app = create_app(flush_interval=9999)
     client = TestClient(app)
     hdrs = {"Authorization": f"Bearer {token}"}
-    assert client.get("/api/v1/search", params={"q": "北地", "content": "full"},
+    assert client.get("/api/v1/search", params={"q": "校园", "content": "full"},
                       headers=hdrs).status_code == 200
-    r2 = client.get("/api/v1/search", params={"q": "北地", "content": "full"},
+    r2 = client.get("/api/v1/search", params={"q": "校园", "content": "full"},
                     headers=hdrs)
     assert r2.status_code == 429                      # 分钟限流（1 次/分）
     assert app.state.quota._counts.get(row.key_id, (None, 0))[1] <= 1   # 预扣已退回
@@ -202,8 +202,8 @@ def test_concurrent_write_tx_and_search_smoke(account):
 
     init_db()
     with session() as s:
-        s.add(Article(account_id=account.id, msgid="seed-1", title="北地",
-                      body_text="北地正文", publish_date=dt.date(2026, 6, 1), url="u"))
+        s.add(Article(account_id=account.id, msgid="seed-1", title="校园",
+                      body_text="校园正文", publish_date=dt.date(2026, 6, 1), url="u"))
         s.commit()
     row, token = create_api_key("并发冒烟", [account.id])
     app = create_app(flush_interval=9999)
@@ -214,7 +214,7 @@ def test_concurrent_write_tx_and_search_smoke(account):
                      publish_date=dt.date(2026, 6, 3), url="u"))
     hold.flush()                                      # 拿到写锁
 
-    r = client.get("/api/v1/search", params={"q": "北地"},
+    r = client.get("/api/v1/search", params={"q": "校园"},
                    headers={"Authorization": f"Bearer {token}"})
     assert r.status_code == 200                       # 只读检索不受写锁影响
 
@@ -235,7 +235,7 @@ def test_concurrent_write_tx_and_search_smoke(account):
 def test_corpus_chars_counts_body_length(account):
     from mpan.db import Article, corpus_chars, session
     with session() as s:
-        s.add(Article(account_id=account.id, msgid="seed-1", title="北地",
-                      body_text="北地正文", publish_date=dt.date(2026, 6, 1), url="u"))
+        s.add(Article(account_id=account.id, msgid="seed-1", title="校园",
+                      body_text="校园正文", publish_date=dt.date(2026, 6, 1), url="u"))
         s.commit()
     assert corpus_chars(account.id) == 4

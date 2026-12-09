@@ -39,7 +39,7 @@ Authorization: Bearer mpa_xxxxxxxxxx_xxxxxxxxxxxxxxxxxxxxxxxxxxxx
 | `category` | 字符串 | 不筛 | 按文章分类精确筛选（如「科研进展」） |
 | `date_from` / `date_to` | 日期 | 不筛 | 按发表日期筛选，`YYYY-MM-DD`，含边界 |
 
-匹配是**连续子串**匹配：`q=雄安` 能命中「雄安校区」；不做同义词/分词扩展/错字纠正（近似检索在规划中的矢量检索版本）。ASCII 不区分大小写，中文原样匹配。特殊字符（`% _ ' " & < >`）按字面量处理，无需转义。
+匹配是**连续子串**匹配：`q=入学通知` 能命中「新生入学」；不做同义词/分词扩展/错字纠正（近似检索在规划中的矢量检索版本）。ASCII 不区分大小写，中文原样匹配。特殊字符（`% _ ' " & < >`）按字面量处理，无需转义。
 
 #### 排序与分页的稳定性
 
@@ -57,7 +57,7 @@ Authorization: Bearer mpa_xxxxxxxxxx_xxxxxxxxxxxxxxxxxxxxxxxxxxxx
   "limit": 20,
   "offset": 0,
   "query": {"terms": ["科研", "进展"], "match": "all", "sort": "date", "content": "snippet"},
-  "accounts": [{"id": 2, "name": "中国地质大学北京"}],
+  "accounts": [{"id": 2, "name": "示例公众号"}],
   "matched_terms": {"科研": 180, "进展": 44},
   "items": [ {…} ]
 }
@@ -134,7 +134,7 @@ curl -G "http://10.0.0.5:8502/api/v1/search" \
 # 取完整正文（Agent 消费全文场景）
 curl -G "http://10.0.0.5:8502/api/v1/search" \
   -H "Authorization: Bearer mpa_xxxx_yyyy" \
-  --data-urlencode "q=雄安校区" --data-urlencode "content=full"
+  --data-urlencode "q=新生入学" --data-urlencode "content=full"
 ```
 
 ### Python（含 429 退避）
@@ -157,7 +157,7 @@ def search(terms, **params):
     raise RuntimeError("重试后仍被限流")
 
 data = search(["科研", "进展"])                     # AND，片段
-data = search(["雄安校区"], content="full")         # 全文，单页 ≤20
+data = search(["新生入学"], content="full")         # 全文，单页 ≤20
 
 # 翻页取全量（snippet 每页 50 时）
 items, offset = [], 0

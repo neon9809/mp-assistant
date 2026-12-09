@@ -12,7 +12,7 @@ from mpan.config import save_settings
 from mpan.db import ApiAudit, ApiKey, session
 
 
-def _seed(account, title, body="北地科研正文", *, read=100):
+def _seed(account, title, body="校园科研正文", *, read=100):
     from mpan.db import Article, ArticleStat
     with session() as s:
         art = Article(account_id=account.id, msgid=f"m-{title}", title=title,
@@ -30,7 +30,7 @@ def _seed(account, title, body="北地科研正文", *, read=100):
 @pytest.fixture()
 def env(account):
     """建文章 + 生成 Key + TestClient（限流/配额用默认配置，按需覆盖）。"""
-    _seed(account, "北地科研成果速递")
+    _seed(account, "校园科研成果速递")
     from mpan.api import create_app
     row, token = create_api_key("测试 Key", [account.id])
     app = create_app(flush_interval=9999)     # 测试里手动 flush
@@ -81,39 +81,39 @@ def test_q_is_required_and_capped_at_10_terms(env):
 
 
 def test_key_query_param_rejected(env):
-    r = env["client"].get("/api/v1/search", params={"q": "北地", "key": "mpa_a_b"},
+    r = env["client"].get("/api/v1/search", params={"q": "校园", "key": "mpa_a_b"},
                           headers=env["auth"])
     assert r.status_code == 400
     assert "Authorization" in r.json()["error"]["message"]
 
 
 def test_dates_inverted_is_400(env):
-    r = _get(env, {"q": "北地", "date_from": "2026-07-01", "date_to": "2026-01-01"})
+    r = _get(env, {"q": "校园", "date_from": "2026-07-01", "date_to": "2026-01-01"})
     assert r.status_code == 400
 
 
 def test_full_content_limit_capped_at_20(env):
-    r = _get(env, {"q": "北地", "content": "full", "limit": 21})
+    r = _get(env, {"q": "校园", "content": "full", "limit": 21})
     assert r.status_code == 400
 
 
 def test_scope_empty_is_403(env):
     set_api_key_accounts(env["row"].key_id, [])
-    r = _get(env, {"q": "北地"})
+    r = _get(env, {"q": "校园"})
     assert r.status_code == 403
     assert r.json()["error"]["code"] == "scope_empty"
 
 
 # ---------------------------------------------------------------- 检索契约
 def test_search_happy_path_contract(env):
-    r = _get(env, {"q": "北地 科研"})
+    r = _get(env, {"q": "校园 科研"})
     assert r.status_code == 200
     body = r.json()
     assert body["total"] == 1 and body["limit"] == 20 and body["offset"] == 0
-    assert body["query"]["terms"] == ["北地", "科研"]
+    assert body["query"]["terms"] == ["校园", "科研"]
     assert body["query"]["match"] == "all"
     assert body["accounts"] == [{"id": env["account"].id, "name": env["account"].name}]
-    assert body["matched_terms"] == {"北地": 1, "科研": 1}
+    assert body["matched_terms"] == {"校园": 1, "科研": 1}
     item = body["items"][0]
     for key in ("id", "msgid", "account_id", "account_name", "title", "url",
                 "publish_date", "category", "read_user", "has_body", "fetch_status",
@@ -123,16 +123,16 @@ def test_search_happy_path_contract(env):
 
 
 def test_match_any_defaults_to_relevance_sort(env):
-    r = _get(env, {"q": "北地", "match": "any"})
+    r = _get(env, {"q": "校园", "match": "any"})
     assert r.json()["query"]["sort"] == "relevance"
-    r = _get(env, {"q": "北地"})
+    r = _get(env, {"q": "校园"})
     assert r.json()["query"]["sort"] == "date"
 
 
 def test_content_full_returns_body_text(env):
-    r = _get(env, {"q": "北地", "content": "full"})
+    r = _get(env, {"q": "校园", "content": "full"})
     item = r.json()["items"][0]
-    assert item["body_text"] == "北地科研正文"
+    assert item["body_text"] == "校园科研正文"
     assert "snippet" not in item and item["highlights"] == []
 
 
@@ -141,10 +141,10 @@ def test_scope_limits_results(env, account):
     other = ensure_account("他号", mock=True)
     from mpan.db import Article
     with session() as s:
-        s.add(Article(account_id=other.id, msgid="o1", title="他号北地",
+        s.add(Article(account_id=other.id, msgid="o1", title="他号校园",
                       body_text="x", publish_date=dt.date(2026, 6, 1), url="u"))
         s.commit()
-    r = _get(env, {"q": "北地"})
+    r = _get(env, {"q": "校园"})
     assert r.json()["total"] == 1                    # 只看得到作用域内账号
     assert {a["id"] for a in r.json()["accounts"]} == {account.id}
 
@@ -152,28 +152,28 @@ def test_scope_limits_results(env, account):
 # ---------------------------------------------------------------- 限流与配额
 def test_minute_rate_limit_is_configurable_and_hot(env):
     save_settings({"api": {"rate_limit_per_minute": 2}})
-    assert _get(env, {"q": "北地"}).status_code == 200
-    assert _get(env, {"q": "北地"}).status_code == 200
-    r = _get(env, {"q": "北地"})
+    assert _get(env, {"q": "校园"}).status_code == 200
+    assert _get(env, {"q": "校园"}).status_code == 200
+    r = _get(env, {"q": "校园"})
     assert r.status_code == 429
     assert r.json()["error"]["code"] == "rate_limited"
     assert int(r.headers["Retry-After"]) >= 1
     assert r.json()["error"]["limit"] == 2
     # 配置即时生效：调高后放行
     save_settings({"api": {"rate_limit_per_minute": 150}})
-    assert _get(env, {"q": "北地"}).status_code == 200
+    assert _get(env, {"q": "校园"}).status_code == 200
 
 
 def test_hourly_full_quota_counts_full_only(env):
     save_settings({"api": {"full_hourly_quota": 2, "rate_limit_per_minute": 100}})
-    assert _get(env, {"q": "北地", "content": "full"}).status_code == 200
-    assert _get(env, {"q": "北地", "content": "full"}).status_code == 200
-    r = _get(env, {"q": "北地", "content": "full"})
+    assert _get(env, {"q": "校园", "content": "full"}).status_code == 200
+    assert _get(env, {"q": "校园", "content": "full"}).status_code == 200
+    r = _get(env, {"q": "校园", "content": "full"})
     assert r.status_code == 429
     assert "小时" in r.json()["error"]["message"]
     assert int(r.headers["Retry-After"]) >= 1
     # snippet 不受小时配额约束
-    assert _get(env, {"q": "北地"}).status_code == 200
+    assert _get(env, {"q": "校园"}).status_code == 200
 
 
 def test_quota_exempt_key_skips_full_quota(env):
@@ -181,7 +181,7 @@ def test_quota_exempt_key_skips_full_quota(env):
     row, token = create_api_key("公文免检", [env["account"].id], quota_exempt=True)
     headers = {"Authorization": f"Bearer {token}"}
     for _ in range(3):
-        r = _get(env, {"q": "北地", "content": "full"}, headers=headers)
+        r = _get(env, {"q": "校园", "content": "full"}, headers=headers)
         assert r.status_code == 200
 
 
@@ -195,8 +195,8 @@ def test_auth_failures_rate_limited_per_ip(env):
 # ---------------------------------------------------------------- 统计与审计落库
 def test_usage_and_audit_flush(env):
     save_settings({"api": {"rate_limit_per_minute": 100}})
-    _get(env, {"q": "北地"})
-    _get(env, {"q": "北地", "content": "full"})
+    _get(env, {"q": "校园"})
+    _get(env, {"q": "校园", "content": "full"})
     flusher = env["app"].state.flusher
     n_keys, n_audit = flusher.flush_now()
     assert n_keys == 1
@@ -212,12 +212,12 @@ def test_usage_and_audit_flush(env):
 
 
 def test_flusher_thread_flushes_periodically(account):
-    _seed(account, "北地周期")
+    _seed(account, "校园周期")
     from mpan.api import create_app
     row, token = create_api_key("周期", [account.id])
     app = create_app(flush_interval=1.0)
     with TestClient(app) as c:                    # with 进入 startup，退出触发 shutdown flush
-        r = c.get("/api/v1/search", params={"q": "北地"},
+        r = c.get("/api/v1/search", params={"q": "校园"},
                   headers={"Authorization": f"Bearer {token}"})
         assert r.status_code == 200
     import time as _t
