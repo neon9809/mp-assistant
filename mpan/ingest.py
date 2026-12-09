@@ -16,7 +16,8 @@ v0.5.1（审计修复）：
 - P0-1 回补日不再被重复查询（计划列表本身就是完整计划，一轮内同一日期只查一次）；
 - P0-2 正文抓取改为带退避的队列：失败文章按 1h/6h/24h/3d/7d 退避，永久失败（无效链接/白名单外/
      404/已删除）或超过 8 次进死信（fetch_dead），死信不占批次；新文章优先；
-- P0-3 网络异常 / 非 JSON / 5xx（errcode=-2）与 -1/45009/45011 一样走指数退避（带抖动）；
+- P0-3 网络异常 / 非 JSON / 5xx（errcode=-2）与 -1/45011 一样走指数退避（带抖动）；
+  v0.1.12：45009 配额耗尽改为立即终止整轮（QuotaExhausted），剩余日期留给下轮；
 - P0-4 无文章日也落分片（n_articles=0，宽限 2 天后 complete），不再每轮重查；
 - P1-1 分片 complete = 窗口走完 **且** 最新快照无 is_delay（与 README 一致）；
 - P1-2 完成水位只由当前区间 [start, end] 的失败决定，回补区失败单独记录；
@@ -62,7 +63,7 @@ from .security import hash_password
 from .wechat_client import APIError, make_client
 
 # 瞬时错误（官方系统繁忙 / 本地网络类 -2 / 配额 / 频控）→ 指数退避重试
-TRANSIENT_ERRCODES = {-1, -2, 45009, 45011}
+TRANSIENT_ERRCODES = {-1, -2, 45011}   # 45009 配额耗尽单独快速终止（v0.1.12），不进退避
 RETRY_BACKOFF = (2, 4, 8)              # 秒；测试里 monkeypatch 为 (0, 0, 0)
 BODY_BATCH_PER_RUN = 30                 # 单次同步最多处理的正文条数（限速保护）
 BODY_MAX_ATTEMPTS = 8                   # 超过即进死信（fetch_dead），管理面板可重置
@@ -104,6 +105,14 @@ def sync_lock(timeout_s: int = 0):
 
 
 # ---------------------------------------------------------------- 重试与查询
+class QuotaExhausted(RuntimeError):
+    """官方接口当日配额耗尽（errcode 45009）。
+
+    配额耗尽在当日内不会恢复，重试只是空耗；由 sync 循环捕获后立即终止本轮，
+    剩余日期的分片保持未完成，留给下一轮（数据不丢，水位不推进）。
+    """
+
+
 def _query_day(client, d: dt.date, with_followers: bool, sleep_s: float,
                api: Dict[str, int], with_articles: bool = True
                ) -> Tuple[List[ArticleTotalRow], List[UserSummaryRow], List[UserCumulateRow]]:
@@ -111,6 +120,8 @@ def _query_day(client, d: dt.date, with_followers: bool, sleep_s: float,
 
     v0.5.1：网络类错误（errcode=-2）也进入退避；退避时长乘以 1~2 的随机抖动，
     避免多账号/多部署齐步重试；api 计数器记录真实接口调用次数（配额可观测）。
+    v0.1.12：errcode 45009（配额耗尽）立即抛 QuotaExhausted——当日配额不会恢复，
+    退避重试与逐日继续只会把剩余请求全部打水漂。
     """
     last_exc: Optional[Exception] = None
     # 纯粉丝补查失败留到下次轮转，避免瞬时错误耗尽其他日期的接口配额。
@@ -132,6 +143,9 @@ def _query_day(client, d: dt.date, with_followers: bool, sleep_s: float,
                 time.sleep(sleep_s)
             return day_rows, sum_rows, cum_rows
         except APIError as e:
+            if e.errcode == 45009:
+                raise QuotaExhausted(
+                    f"{d} 接口配额耗尽（errcode 45009）：本轮终止") from e
             if e.errcode not in TRANSIENT_ERRCODES:
                 raise
             last_exc = e
@@ -515,6 +529,7 @@ def sync_account(acc: Account, client, start: Optional[dt.date] = None,
         done_articles = 0
         failed_days: List[Tuple[dt.date, str]] = []
         delayed_days: List[dt.date] = []
+        quota_exhausted: Optional[Tuple[dt.date, int]] = None
         now = dt.datetime.now()
         api: Dict[str, int] = {"n": 0}
 
@@ -522,6 +537,15 @@ def sync_account(acc: Account, client, start: Optional[dt.date] = None,
             try:
                 day_rows, sum_rows, cum_rows = _query_day(client, d, with_followers, sleep_s, api,
                                                           with_articles=d in article_days)
+            except QuotaExhausted as e:
+                # v0.1.12：配额耗尽立即终止整轮——剩余天数不消耗任何调用，
+                # 分片保持未完成，水位不推进，下轮自动接着补。
+                failed_days.append((d, str(e)))
+                if d in article_days:
+                    _mark_day_failed(s, acc.id, d, str(e))
+                remaining = len(plan_days) - plan_days.index(d) - 1
+                quota_exhausted = (d, remaining)
+                break
             except APIError as e:
                 failed_days.append((d, f"errcode={e.errcode} {str(e)[:120]}"))
                 if d in article_days:
@@ -575,12 +599,18 @@ def sync_account(acc: Account, client, start: Optional[dt.date] = None,
         run.finished_at = dt.datetime.now()
         run.articles = done_articles
         run.api_calls = api["n"]
-        if failed_days and done_articles == 0:
+        if quota_exhausted:
+            run.status = "failed"
+        elif failed_days and done_articles == 0:
             run.status = "failed"
         elif failed_days:
             run.status = "partial"
         else:
             run.status = "success"
+        if quota_exhausted:
+            qd, remaining = quota_exhausted
+            msgs.insert(0, f"接口配额耗尽（errcode 45009）：本轮在 {qd} 终止，"
+                           f"剩余 {remaining} 天未执行（分片未完成，下轮自动补）")
         if cur_fail:
             det = "；".join(f"{d}:{m}" for d, m in [(d, m) for d, m in failed_days if d in cur_fail][:6])
             msgs.append(f"失败 {len(cur_fail)} 天（未推进水位，超过 6 天略）：{det}")

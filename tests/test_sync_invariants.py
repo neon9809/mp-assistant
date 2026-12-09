@@ -279,7 +279,9 @@ def test_follower_backfill_rotates_past_500_empty_days(account):
         if day in (target, delayed):
             return [UserCumulateRow(ref_date=day, cumulate_user=42)]
         if day == days[0] and totals.count(day) > 1:
-            raise APIError("quota", errcode=45009)
+            # v0.1.12 起 45009=配额耗尽会快速终止整轮，这里用仍是瞬时类的 45011（频控）
+            # 触发重试，保持「瞬时错误不占轮转批次」的测试意图。
+            raise APIError("rate limit", errcode=45011)
         return []
 
     client.get_user_summary = summary
