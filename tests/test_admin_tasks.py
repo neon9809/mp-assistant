@@ -29,7 +29,8 @@ def test_board_switch_isolates_search_and_confirmation(account, monkeypatch, unl
         s.commit()
     app = _admin(monkeypatch, unlock_admin)
     tasks = app.radio(key="admin_task")
-    assert len(tasks.options) == 8
+    assert len(tasks.options) == 9          # v0.1.12 起含「API 密钥」
+    assert "API 密钥" in tasks.options
     assert not app.tabs
     tasks.set_value("专题榜单").run()
     key = f"tb_pick_{account.id}"

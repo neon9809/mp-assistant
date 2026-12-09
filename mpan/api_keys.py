@@ -186,3 +186,69 @@ class UsageBuffer:
             raise
         finally:
             s.close()
+
+
+# ---------------------------------------------------------------- 全局配置与面板取数
+DEFAULT_RATE_LIMIT_PER_MINUTE = 150     # 定稿 §五：面板可调，不写死
+DEFAULT_FULL_HOURLY_QUOTA = 500
+
+
+def api_limits() -> Dict[str, int]:
+    """读取 settings.json 的 api 段，缺省回落到定稿默认值。"""
+    from .config import load_settings
+    api = load_settings().get("api") or {}
+    try:
+        rate = int(api.get("rate_limit_per_minute", DEFAULT_RATE_LIMIT_PER_MINUTE))
+        quota = int(api.get("full_hourly_quota", DEFAULT_FULL_HOURLY_QUOTA))
+    except (TypeError, ValueError):
+        rate = DEFAULT_RATE_LIMIT_PER_MINUTE
+        quota = DEFAULT_FULL_HOURLY_QUOTA
+    return {"rate_limit_per_minute": rate, "full_hourly_quota": quota}
+
+
+def save_api_limits(*, rate_limit_per_minute: Optional[int] = None,
+                    full_hourly_quota: Optional[int] = None) -> Dict[str, int]:
+    """局部更新限流/配额（None 的项保持原值）。非法值抛 ValueError 且不落盘。"""
+    from .config import load_settings, save_settings
+    cur = api_limits()
+    out = {}
+    for name, val in (("rate_limit_per_minute", rate_limit_per_minute),
+                      ("full_hourly_quota", full_hourly_quota)):
+        if val is None:
+            out[name] = cur[name]
+            continue
+        if isinstance(val, float) or not isinstance(val, int) or isinstance(val, bool) or val < 1:
+            raise ValueError(f"{name} 必须是不小于 1 的整数，收到 {val!r}")
+        out[name] = val
+    s = load_settings()
+    s.setdefault("api", {}).update(out)
+    save_settings(s)
+    return out
+
+
+def list_api_keys() -> List[Dict[str, object]]:
+    """管理面板列表：不含 secret_hash/token 等敏感材料；作用域账号已删的显示空。"""
+    init_db()
+    s = session()
+    try:
+        names = {a.id: a.name for a in s.query(Account)}
+        rows = []
+        for k in s.query(ApiKey).order_by(ApiKey.id).all():
+            scope = [r[0] for r in s.query(ApiKeyAccount.account_id)
+                     .filter_by(api_key_id=k.id).order_by(ApiKeyAccount.account_id)]
+            rows.append({
+                "id": k.id,
+                "key_id": k.key_id,
+                "label": k.label,
+                "accounts": [names[aid] for aid in scope if aid in names],
+                "account_ids": scope,
+                "quota_exempt": bool(k.quota_exempt),
+                "created_at": k.created_at,
+                "revoked": k.revoked_at is not None,
+                "revoked_at": k.revoked_at,
+                "last_used_at": k.last_used_at,
+                "call_count": k.call_count or 0,
+            })
+        return rows
+    finally:
+        s.close()

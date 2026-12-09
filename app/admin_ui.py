@@ -521,6 +521,108 @@ def _periods_from_frame(edited: pd.DataFrame):
     return periods, errors
 
 
+def _api_keys_panel() -> None:
+    """检索 API 密钥管理（v0.1.12）：全局限流配置 / 生成 / 列表 / 改作用域 / 吊销。
+
+    明文令牌只在创建后显示一次（清除前驻留会话，刷新即消失）；审计只记
+    key_id 与备注，绝不含令牌或搜索词。
+    """
+    from mpan.api_keys import (
+        api_limits,
+        create_api_key,
+        list_api_keys,
+        revoke_api_key,
+        save_api_limits,
+        set_api_key_accounts,
+    )
+    from mpan.db import init_db
+    init_db()      # 幂等：AppTest/独立调用路径下 app.py 的启动建表不保证已发生
+    accounts = _accounts_lookup()
+    acc_names = {a[0]: a[1] for a in accounts}
+    st.caption("密钥供检索 API（GET /api/v1/search）使用：明文只在生成时显示一次，"
+               "泄露即刻吊销；检索范围决定该 Key 能查到哪些账号的文章，改动即时生效、无需重发。")
+
+    st.subheader("全局限流与配额")
+    st.caption("对所有 Key 生效，改后即时生效（写进 settings.json）。重启后分钟限流窗口清零；"
+               "多进程部署时各进程独立计数。当前单机压测基线约 200–250 QPS，"
+               "调高限流前请自行评估设备能力。")
+    lim = api_limits()
+    n_rate = st.number_input("分钟限流（次 / 分钟 / Key）", min_value=1, step=10,
+                             value=int(lim["rate_limit_per_minute"]), key="api_rate_limit")
+    n_quota = st.number_input("全文返回小时配额（篇 / 小时 / Key）", min_value=1, step=50,
+                              value=int(lim["full_hourly_quota"]), key="api_full_quota")
+    if st.button("保存限流配置", type="primary", key="api_limits_save"):
+        try:
+            save_api_limits(rate_limit_per_minute=int(n_rate),
+                            full_hourly_quota=int(n_quota))
+            audit_log("save-api-limits", f"rate={int(n_rate)}/min quota={int(n_quota)}/h")
+            st.success("已保存，即时生效")
+        except ValueError as e:
+            st.error(str(e))
+
+    st.divider()
+    st.subheader("生成密钥")
+    n_label = st.text_input("备注（必填，方便泄露时识别与吊销）", key="api_key_label",
+                            placeholder="如：公文写作系统 / Agent-B")
+    n_scope = st.multiselect("检索范围（可多选；清空 = 该 Key 无法检索）",
+                             list(acc_names), format_func=acc_names.get,
+                             default=list(acc_names), key="api_key_scope_ms")
+    n_exempt = st.toggle("不受全文配额限制（仍受分钟限流）", value=False, key="api_key_exempt",
+                         help="给可信调用方（如公文写作系统）用：跳过全文小时配额")
+    if st.button("生成密钥", type="primary", key="api_key_create"):
+        try:
+            _row, token = create_api_key(n_label.strip(), n_scope, quota_exempt=n_exempt)
+            st.session_state["api_new_token"] = token
+            audit_log("api-key-create",
+                      f"{n_label.strip()} key_id={_row.key_id} scope={len(n_scope)} "
+                      f"exempt={n_exempt}")
+            st.rerun()
+        except ValueError as e:
+            st.error(str(e))
+
+    token = st.session_state.get("api_new_token")
+    if token:
+        st.warning("请立即复制保存——明文仅此一次显示，清除或刷新后无法再查看。")
+        st.code(token, language=None)
+        if st.button("我已保存，清除显示", key="api_token_dismiss"):
+            st.session_state.pop("api_new_token", None)
+            st.rerun()
+
+    st.divider()
+    st.subheader("已有密钥")
+    rows = list_api_keys()
+    if not rows:
+        st.caption("还没有密钥，先在上面生成一个。")
+    for r in rows:
+        status = "已吊销" if r["revoked"] else "启用中"
+        head = f"{r['label'] or '(无备注)'} · {r['key_id']} · {status}"
+        with st.expander(head):
+            scope_txt = "、".join(r["accounts"]) or "（空）"
+            used = r["last_used_at"].strftime("%Y-%m-%d %H:%M") if r["last_used_at"] else "从未使用"
+            st.caption(f"作用域：{scope_txt}　|　调用 {r['call_count']} 次，最近 {used}　|　"
+                       f"创建 {r['created_at'].strftime('%Y-%m-%d %H:%M')}"
+                       + ("　|　不受全文配额" if r["quota_exempt"] else "")
+                       + (f"　|　吊销于 {r['revoked_at'].strftime('%Y-%m-%d %H:%M')}"
+                          if r["revoked_at"] else ""))
+            new_scope = st.multiselect("检索范围", list(acc_names), format_func=acc_names.get,
+                                       default=r["account_ids"],
+                                       key=f"api_scope_ms_{r['key_id']}")
+            c1, c2 = st.columns([1, 1])
+            with c1:
+                if st.button("保存作用域", key=f"api_scope_save_{r['key_id']}",
+                             disabled=r["revoked"]):
+                    set_api_key_accounts(r["key_id"], new_scope)
+                    audit_log("api-key-scope-edit",
+                              f"{r['key_id']} → {len(new_scope)} 账号")
+                    st.rerun()
+            with c2:
+                if st.button("吊销", key=f"api_revoke_{r['key_id']}",
+                             disabled=r["revoked"], type="primary"):
+                    revoke_api_key(r["key_id"])
+                    audit_log("api-key-revoke", f"{r['key_id']} {r['label']}")
+                    st.rerun()
+
+
 def render_admin_dialog(acc_name: str, conf: dict):
     """通过门禁后，仅执行选中的管理任务。"""
     # v0.1.2：加了 gate_configured 条件——fresh start（未配置任何认证）时不再出现
@@ -560,7 +662,7 @@ def render_admin_dialog(acc_name: str, conf: dict):
                  "2. 切到目标账号，在「数据起点与同步」设置起点并立即补跑。\n"
                  "3. 同步完成后查看看板，在「专题榜单」整理文章，或在「报告导出」下载月报。")
     task = st.radio("选择管理任务", ["公众号凭据", "数据起点与同步", "关键词排除", "学期起止",
-                                   "专题榜单", "报告导出", "LLM 配置", "安全"],
+                                   "专题榜单", "API 密钥", "报告导出", "LLM 配置", "安全"],
                     horizontal=True, key="admin_task")
 
     if task == "公众号凭据":
@@ -1048,6 +1150,9 @@ def render_admin_dialog(acc_name: str, conf: dict):
                 st.session_state.pop("tb_search_result", None)
                 st.cache_data.clear()
                 st.success(f"已删除「{pick}」")
+
+    elif task == "API 密钥":
+        _api_keys_panel()
 
     # ---------------------------------------------------------------- 报告导出（v0.5.4）
     elif task == "报告导出":
