@@ -29,11 +29,21 @@ def test_page_constants_cover_all_nav_pages():
         f"页名常量与 PAGES 不一致：常量={sorted(names)} PAGES={C.PAGES}")
 
 
-@pytest.mark.parametrize("page", ["总览", "榜单", "关键词", "选题助手", "专题榜单", "系统状态"])
+@pytest.mark.parametrize("page", ["总览", "榜单", "关键词", "选题助手", "专题榜单",
+                                  "检索", "系统状态"])
 def test_page_constant_values(page):
     from mpan import constants as C
 
     mapping = {"总览": C.PAGE_OVERVIEW, "榜单": C.PAGE_RANK, "关键词": C.PAGE_KEYWORDS,
-               "选题助手": C.PAGE_TOPICS, "专题榜单": C.PAGE_BOARDS, "系统状态": C.PAGE_STATUS}
+               "选题助手": C.PAGE_TOPICS, "专题榜单": C.PAGE_BOARDS, "检索": C.PAGE_SEARCH,
+               "系统状态": C.PAGE_STATUS}
     assert mapping[page] == page
     assert page in C.PAGES
+
+
+def test_search_page_sits_before_status():
+    """检索页在「系统状态」左侧（导航倒数第二项；管理面板是 PAGES 最后一项）——定稿 §6.1。"""
+    from mpan import constants as C
+
+    assert C.PAGES.index(C.PAGE_SEARCH) == C.PAGES.index(C.PAGE_STATUS) - 1
+    assert C.PAGES[-3] == C.PAGE_SEARCH

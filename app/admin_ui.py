@@ -922,7 +922,8 @@ def render_admin_dialog(acc_name: str, conf: dict):
         st.divider()
         st.subheader("需要验证的页面")
         st.caption("首次验证 30 分钟免验证；当天第 3 次验证 3 天；5 天内第 5 次 30 天；一天不活跃重新计算。"
-                   "管理员密码记住 1 天。")
+                   "管理员密码记住 1 天。新页面（如「检索」）上线时默认不受保护——"
+                   "发布后必须在这里手动勾选保存，否则该页公开访问。")
         cur = [p for p in PAGES if p in protected_pages(conf)]
         picked = st.multiselect("受保护页面", PAGES, default=cur, key="totp_pages_ms")
         c1, c2, c3 = st.columns([1, 1, 1])

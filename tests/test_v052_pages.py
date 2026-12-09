@@ -183,4 +183,4 @@ def test_admin_panel_renders_protected_pages_section(monkeypatch, unlock_admin):
     assert at.button(key="save_pages") and at.button(key="reset_pages")
 
 
-PAGES_ALL = ["总览", "榜单", "关键词", "选题助手", "专题榜单", "系统状态", "管理"]
+PAGES_ALL = ["总览", "榜单", "关键词", "选题助手", "专题榜单", "检索", "系统状态", "管理"]

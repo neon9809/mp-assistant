@@ -6,7 +6,7 @@ from collections import OrderedDict
 
 APP_NAME = "公众号分析助手"
 APP_EN = "mp-assistant"
-APP_VER = "v0.1.11"
+APP_VER = "v0.1.12"
 
 # 官方逐篇数据起点（getarticletotaldetail）
 DATA_ORIGIN = "2025-11-01"
@@ -55,10 +55,12 @@ PAGE_RANK = "榜单"
 PAGE_KEYWORDS = "关键词"
 PAGE_TOPICS = "选题助手"
 PAGE_BOARDS = "专题榜单"
+PAGE_SEARCH = "检索"
 PAGE_STATUS = "系统状态"
 PAGE_ADMIN = "管理"
 
-PAGES = [PAGE_OVERVIEW, PAGE_RANK, PAGE_KEYWORDS, PAGE_TOPICS, PAGE_BOARDS, PAGE_STATUS, PAGE_ADMIN]
+PAGES = [PAGE_OVERVIEW, PAGE_RANK, PAGE_KEYWORDS, PAGE_TOPICS, PAGE_BOARDS,
+         PAGE_SEARCH, PAGE_STATUS, PAGE_ADMIN]
 
 # 学期默认表（config.toml [periods] / 管理员面板未配置时的回退；v0.5.1 从 analysis 移入）
 DEFAULT_SEMESTERS = [

@@ -28,6 +28,9 @@ curl http://localhost:8501/_stcore/health   # 200 即就绪
 | `migrate` | 一次性任务：`scripts/migrate.py` 幂等迁移（空库建表 / 旧库升级），app/worker 等它成功后再启动 |
 | `app` | Streamlit 看板，端口 8501，healthcheck `/_stcore/health` |
 | `worker` | 常驻 worker：每日 08:10 同步 + 启动补漏 + 管理任务队列 |
+| `api` | 检索 API（v0.1.12），端口 8502（`0.0.0.0:8502`），healthcheck `/api/v1/health`；密钥在管理面板「API 密钥」生成 |
+
+**关于 `api` 服务**：明文 HTTP（内网部署决策），鉴权只靠 API Key；必须**单实例运行**——分钟限流与全文小时配额计数在进程内存，多实例各自计数、限额按实例数放大。access log 默认关闭（URL 含搜索词），需要时 `command` 加 `--access-log`。上线步骤与接口契约见 README「检索 API」章节；发布后记得把「检索」页加入管理面板的受保护页面。
 
 数据都在宿主机 `./data`（SQLite 库、审计日志、备份、词表），升级镜像不丢数据。
 

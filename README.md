@@ -12,6 +12,7 @@ datacube 接口同步**逐篇阅读数据**与**文章正文**，提供看板、
 - **榜单**：总榜 / 增量榜 / 完读率 / 订阅观众 / 朋友圈 / 算法推荐 / 好友转发 / 搜一搜
 - **专题榜单**：管理员自选文章集合成榜，子榜口径与榜单页一致
 - **关键词**：jieba 词性 + 领域词表 + 短语搭配，评分公式显式（文档频率 × 词长 × 标题通道）
+- **检索**（v0.1.12）：关键词 AND/OR 全文检索，看板「检索」页（胶囊输入、片段/全文、命中高亮、CSV）；对外 `GET /api/v1/search` 供 Agent 调用
 - **选题助手**：高校内容节点日历 + 历史同期表现 + LLM 建议（可选，显式按钮触发）
 - **Word 月报**：按当前账号选择月份生成，或下载该账号最近 12 份报告（`read_user` 口径 + 下月节点预告）
 - **每日自动分析**：常驻 worker（08:10 同步 + 缺口回补 + 正文抓取 + 分类），管理面板补跑
@@ -124,10 +125,60 @@ mpan/nlp.py             jieba 词性 + 领域词表（内置通用 + 管理面�
 mpan/topics.py          选题节点日历与历史同期
 mpan/report.py          Word 月报
         ↓
-app/                    Streamlit 看板（app.py + data_access / ui_charts / admin_ui）
+app/                    Streamlit 看板（app.py + data_access / ui_charts / admin_ui / search_page）
+mpan/api.py             检索 API（FastAPI · GET /api/v1/search · Bearer Key · 限流/配额）
 ```
 
 多账号：`config.toml` 写多个 `[[accounts]]`，或直接在管理面板「公众号凭据」新增；数据按账号隔离，看板顶部切换（单账号不显示切换器）。
+
+## 检索 API（v0.1.12）
+
+库内文章的标题+正文关键词检索，供 Agent / 其他系统程序化调用。明文 HTTP（内网部署决策），鉴权只靠 API Key。
+
+### 认证与密钥管理
+
+- 管理面板 →「API 密钥」→ 生成：填备注、选检索范围（可多账号）、勾选"不受全文配额"（可信调用方用）；明文 `mpa_<key_id>_<secret>` **只显示一次**，泄露立即吊销（即时生效，无需重发——改作用域也不用重发）。
+- 请求头：`Authorization: Bearer mpa_<key_id>_<secret>`。**禁止 `?key=` 传参**（会落进代理/访问日志）。
+
+### `GET /api/v1/search`
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `q` | 必填 | 关键词，空格分隔可传多个 `q=`；最多 10 个词 |
+| `match` | `all` | `all`=全部词命中（AND）；`any`=任一词命中（OR）。注意 `any` 在中文常见词下召回极宽（实测 86%），故默认按相关度排序 |
+| `sort` | `all`→`date` / `any`→`relevance` | `date` 时间倒序 / `relevance` 相关度（标题命中优先）/ `reads` 阅读量（无快照置后） |
+| `content` | `snippet` | `snippet`=命中词前后各 40 字 + `highlights` 坐标；`full`=完整正文（单页上限 20 篇） |
+| `limit` / `offset` | 20 / 0 | 分页；snippet 上限 100，full 上限 20 |
+| `category` / `date_from` / `date_to` | — | 分类与发表日期筛选 |
+| `snippet_chars` | 40 | 1–200 |
+
+```bash
+curl -H "Authorization: Bearer mpa_k1d_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" \
+     "http://<host>:8502/api/v1/search?q=科研&q=进展&content=full&limit=5"
+```
+
+响应含 `total / query / accounts / matched_terms / items`；item 含 `title, url, publish_date, category, read_user, has_body, fetch_status, score, snippet|body_text, highlights`。`highlights` 为码点 `[start,end)`、相对片段；`content=full` 时无片段、`highlights=[]`。`has_body=false` 表示正文抓取失败（`fetch_status=failed`），`body_text` 为空串不是文章为空。`score` 是不透明数值，不得跨查询比较绝对值（未来换检索实现语义会变）。
+
+### 限流与配额（管理面板可调，即时生效）
+
+- **分钟限流**：默认 150 次/分/Key（`settings.json` 的 `api.rate_limit_per_minute`），进程内存滑动窗口。超出返回 429 + `Retry-After`，`error.limit` 回显当前值。单 worker 实测吞吐 ~200–250 QPS（349 篇库），调高前自行评估设备。注意：重启清零；**多 worker/多实例部署时限额按进程数放大**，且各实例计数独立——`python -m mpan.api` 设计为单实例运行。
+- **全文小时配额**：`content=full` 按自然小时计篇数，默认 500 篇/时（`api.full_hourly_quota`）；`snippet` 不受此配额约束。可对单个 Key 勾选「不受限」（`quota_exempt`，跳过小时配额，仍受分钟限流）。
+- **认证失败**：按 `IP+key_id` 限速 10 次/分；401 统一 ~200ms 延迟防时序探测。
+
+### 错误契约
+
+统一 `{"error": {"code": "...", "message": "..."}}`：400 `invalid_argument`（参数越界/词数超限/日期倒置）、401 `unauthorized`、403 `scope_empty`（Key 作用域为空）、404 `not_found`、429 `rate_limited`（带 `Retry-After`）、500 `internal_error`（不泄堆栈）。
+
+### 审计与隐私
+
+- 调用按 `(key_id, 自然小时)` 聚合到 `api_audit` 表（次数 + full 篇数）；**不记录搜索关键词**；access log 默认关闭（uvicorn 会把含搜索词的完整 URL 写盘，如需开启用 `--access-log` 显式打开）。
+- 备份恢复注意：恢复旧备份 = 其后新建的 Key 丢失、**已吊销 Key 复活**，恢复后到管理面板人工核对密钥列表。
+
+### 上线步骤（新部署必做）
+
+1. 管理面板 → 安全 → 需要验证的页面 → 勾选「检索」→ 保存（新页默认公开，不勾就是匿名可访问）。
+2. 管理面板 → API 密钥 → 生成 Key 并配置检索范围。
+3. `docker compose up -d api`（compose 已含 healthcheck；GHCR 部署用 `docker-compose.ghcr.yml`，已同步包含 api 服务）。
 
 ## 安全
 

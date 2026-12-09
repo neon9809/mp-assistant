@@ -49,6 +49,7 @@ from data_access import (  # noqa: E402
     topic_boards,
 )
 from rank_boards import full_board_button, full_board_df, safe_filename  # noqa: E402
+from search_page import categories_of, render_search_page  # noqa: E402
 from ui_charts import (  # noqa: E402
     area_monthly_reads,
     donut,
@@ -78,6 +79,7 @@ from mpan.constants import (  # noqa: E402
     PAGE_KEYWORDS,
     PAGE_OVERVIEW,
     PAGE_RANK,
+    PAGE_SEARCH,
     PAGE_STATUS,
     PAGE_TOPICS,
     PAGES,
@@ -689,6 +691,13 @@ if nav == PAGE_TOPICS:
                         st.error(f"LLM 调用失败：{st.session_state[cache_key + '_err']}")
                 elif budget_left <= 0:
                     st.caption("今日 LLM 调用额度已用完，明日再试。")
+
+# ------------------------------------------------------------------ 检索（v0.1.12）
+if nav == PAGE_SEARCH:
+    if _locked(PAGE_SEARCH):
+        locked_page(CONF, PAGE_SEARCH)
+    else:
+        render_search_page(acc_id, categories_of(acc_id))
 
 # ------------------------------------------------------------------ 系统状态
 if nav == PAGE_STATUS:
