@@ -34,6 +34,7 @@ from sqlalchemy import (
     UniqueConstraint,
     create_engine,
     event,
+    func,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
@@ -417,7 +418,8 @@ def get_engine():
         url = _engine_url()
         if url.startswith("sqlite:///") and not url.startswith("sqlite:////"):
             Path(ROOT / url.replace("sqlite:///", "")).parent.mkdir(parents=True, exist_ok=True)
-        _engine = create_engine(url, future=True)
+        _engine = create_engine(url, future=True,
+                                connect_args={"timeout": 5.0})  # busy_timeout 显式化（复审 P2-10）
         if url.startswith("sqlite"):
             @event.listens_for(_engine, "connect")
             def _sqlite_pragma(dbapi_conn, _record):  # P2-1：外键 + WAL
@@ -467,6 +469,20 @@ def reset_ro_engine() -> None:
     """测试/换库用：丢弃只读引擎缓存。"""
     global _engine_ro, _SessionFactory_ro
     _engine_ro, _SessionFactory_ro = None, None
+
+
+def corpus_chars(account_id: int) -> int:
+    """该账号全部文章的正文总字数（语料规模观测点，v0.1.12 补丁 P2-9）。
+
+    INSTR↔FTS5 切换阈值（≤2000 万字，定稿 §三）依赖这个数可观测。
+    """
+    s = session()
+    try:
+        v = s.query(func.coalesce(func.sum(func.length(Article.body_text)), 0)) \
+             .filter(Article.account_id == account_id).scalar()
+        return int(v or 0)
+    finally:
+        s.close()
 
 
 def _add_missing_columns(engine) -> list:

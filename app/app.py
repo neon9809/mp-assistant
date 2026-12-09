@@ -727,7 +727,8 @@ if nav == PAGE_STATUS:
             s.close()
 
         last = runs[0] if runs else None
-        c1, c2, c3, c4, c5 = st.columns(5)
+        from mpan.db import corpus_chars
+        c1, c2, c3, c4, c5, c6 = st.columns(6)
         c1.metric("上次同步", last.started_at.strftime("%Y-%m-%d %H:%M") if last else "—")
         c2.metric("同步结果", {"success": "成功", "failed": "失败", "partial": "部分成功",
                               "running": "进行中"}.get(last.status, "—") if last else "暂无记录")
@@ -737,6 +738,9 @@ if nav == PAGE_STATUS:
                   help=f"含延迟 {len(delayed_shards)} 天；空日 {len(empty_shards)} 天")
         c5.metric("正文失败 / 死信", f"{n_body_fail} / {n_dead}",
                   help="死信不再重试，可在管理面板重置")
+        corpus_n = corpus_chars(acc_id)
+        c6.metric("语料字数", f"{corpus_n:,}",
+                  help="本账号全部文章正文总字数；全文检索的全表扫描在 2000 万字内可用（超出需评估换全文索引）")
         # v0.1.7：接口每日配额显示（getApiQuota）+ 45009 配额耗尽警示
         if not _is_mock(acc_name):
             acc_cfg = next((a for a in CONF.get("accounts", []) if a.get("name") == acc_name), {})

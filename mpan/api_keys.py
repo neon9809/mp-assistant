@@ -154,25 +154,32 @@ class UsageBuffer:
         self.max_rows = int(max_rows)
         self._pending: Dict[str, List] = {}   # key_id -> [count, last_used_at]
         self._started = time.monotonic()
+        self._lock = __import__("threading").Lock()
 
     def record(self, key_id: str, now: Optional[dt.datetime] = None) -> None:
-        slot = self._pending.setdefault(key_id, [0, None])
-        slot[0] += 1
-        slot[1] = now or dt.datetime.now()
+        with self._lock:
+            slot = self._pending.setdefault(key_id, [0, None])
+            slot[0] += 1
+            slot[1] = now or dt.datetime.now()
 
     def should_flush(self, now: Optional[float] = None) -> bool:
-        if not self._pending:
-            return False
-        if len(self._pending) >= self.max_rows:
-            return True
-        return (now or time.monotonic()) - self._started >= self.period_s
+        with self._lock:
+            if not self._pending:
+                return False
+            if len(self._pending) >= self.max_rows:
+                return True
+            return (now or time.monotonic()) - self._started >= self.period_s
 
     def flush(self) -> int:
-        if not self._pending:
-            return 0
-        pending, self._pending = self._pending, {}
-        s = session()
+        """批量落库并清空缓冲。失败时把 pending 与失败期间新 record 的数据
+        **合并**放回（复审 P2-4：整体覆盖会丢失败期间并发 record 的计数）。"""
+        with self._lock:
+            if not self._pending:
+                return 0
+            pending, self._pending = self._pending, {}
+        s = None
         try:
+            s = session()
             for key_id, (count, last) in pending.items():
                 row = s.query(ApiKey).filter_by(key_id=key_id).first()
                 if row is None:
@@ -182,10 +189,18 @@ class UsageBuffer:
             s.commit()
             return len(pending)
         except Exception:
-            self._pending = pending          # 写库失败：数据放回缓冲，等下次 flush
+            with self._lock:                  # 失败期间新数据在新 dict 里，合并回去
+                for k, v in self._pending.items():
+                    old = pending.get(k)
+                    if old is None:
+                        pending[k] = v
+                    else:
+                        pending[k] = [old[0] + v[0], max(old[1], v[1])]
+                self._pending = pending
             raise
         finally:
-            s.close()
+            if s is not None:
+                s.close()
 
 
 def _hour_key(now: Optional[dt.datetime] = None) -> str:
@@ -202,22 +217,28 @@ class AuditBuffer:
 
     def __init__(self):
         self._pending: Dict[Tuple[str, str], List[int]] = {}
+        self._lock = __import__("threading").Lock()
 
     def record(self, key_id: str, full_articles: int = 0,
                now: Optional[dt.datetime] = None) -> None:
-        slot = self._pending.setdefault((key_id, _hour_key(now)), [0, 0])
-        slot[0] += 1
-        slot[1] += int(full_articles)
+        with self._lock:
+            slot = self._pending.setdefault((key_id, _hour_key(now)), [0, 0])
+            slot[0] += 1
+            slot[1] += int(full_articles)
 
     def __len__(self) -> int:
-        return len(self._pending)
+        with self._lock:
+            return len(self._pending)
 
     def flush(self) -> int:
-        if not self._pending:
-            return 0
-        pending, self._pending = self._pending, {}
-        s = session()
+        """批量 upsert。失败时 pending 与失败期间新 record **合并**放回。"""
+        with self._lock:
+            if not self._pending:
+                return 0
+            pending, self._pending = self._pending, {}
+        s = None
         try:
+            s = session()
             for (key_id, hour), (calls, fulls) in pending.items():
                 row = s.query(ApiAudit).filter_by(key_id=key_id, hour=hour).first()
                 if row is None:
@@ -230,10 +251,18 @@ class AuditBuffer:
             s.commit()
             return len(pending)
         except Exception:
-            self._pending = pending
+            with self._lock:
+                for k, v in self._pending.items():
+                    old = pending.get(k)
+                    if old is None:
+                        pending[k] = v
+                    else:
+                        pending[k] = [old[0] + v[0], old[1] + v[1]]
+                self._pending = pending
             raise
         finally:
-            s.close()
+            if s is not None:
+                s.close()
 
 
 class StatsFlusher:
@@ -277,9 +306,16 @@ DEFAULT_FULL_HOURLY_QUOTA = 500
 
 
 def api_limits() -> Dict[str, int]:
-    """读取 settings.json 的 api 段，缺省回落到定稿默认值。"""
-    from .config import load_settings
-    api = load_settings().get("api") or {}
+    """读取 settings.json 的 api 段，缺省回落到定稿默认值。
+
+    settings.json 损坏（SettingsCorrupted）时同样回落默认并继续服务——
+    限流/配额是防护参数，不能因为配置文件损坏把整个检索 API 打成 500（复审 P2-5）。
+    """
+    from .config import SettingsCorrupted, load_settings
+    try:
+        api = load_settings().get("api") or {}
+    except SettingsCorrupted:
+        api = {}
     try:
         rate = int(api.get("rate_limit_per_minute", DEFAULT_RATE_LIMIT_PER_MINUTE))
         quota = int(api.get("full_hourly_quota", DEFAULT_FULL_HOURLY_QUOTA))

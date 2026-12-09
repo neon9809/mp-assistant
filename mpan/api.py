@@ -64,11 +64,16 @@ def _err(status: int, code: str, message: str, *, retry_after=None, limit=None):
 
 
 class _Window:
-    """进程内滑动窗口计数器（分钟限流 / 失败限速共用）。"""
+    """进程内滑动窗口计数器（分钟限流 / 失败限速共用）。
+
+    全部操作持锁（v0.1.12 补丁，复审 P2-2）：prune+append 非原子会让并发首波
+    越过阈值；peek 后空键即清理（P2-3），失败限速键不随来源 IP 无界增长。
+    """
 
     def __init__(self, window_s: float = 60.0):
         self.window_s = window_s
         self._hits: Dict[str, deque] = {}
+        self._lock = __import__("threading").Lock()
 
     def _prune(self, key: str, now: float) -> deque:
         dq = self._hits.setdefault(key, deque())
@@ -77,50 +82,78 @@ class _Window:
         return dq
 
     def peek(self, key: str, limit: int) -> Optional[int]:
-        """只读检查：超限返回剩余等待秒数，否则 None（不记账）。"""
-        dq = self._prune(key, time.monotonic())
-        if len(dq) >= limit:
-            return int(self.window_s - (time.monotonic() - dq[0])) + 1
-        return None
+        """只读检查：超限返回剩余等待秒数，否则 None（不记账）；顺手清空键。"""
+        with self._lock:
+            dq = self._prune(key, time.monotonic())
+            if not dq:
+                self._hits.pop(key, None)
+                return None
+            if len(dq) >= limit:
+                return int(self.window_s - (time.monotonic() - dq[0])) + 1
+            return None
 
     def record(self, key: str) -> None:
-        self._prune(key, time.monotonic()).append(time.monotonic())
+        with self._lock:
+            self._prune(key, time.monotonic()).append(time.monotonic())
 
     def check(self, key: str, limit: int) -> Optional[int]:
-        """未超限则记账并返回 None；超限返回还需等待的秒数（至少 1）。"""
-        wait = self.peek(key, limit)
-        if wait is None:
-            self.record(key)
-        return wait
+        """检查+记账原子完成：未超限记账并返回 None；超限返回等待秒数（至少 1）。"""
+        with self._lock:
+            dq = self._prune(key, time.monotonic())
+            if len(dq) >= limit:
+                return int(self.window_s - (time.monotonic() - dq[0])) + 1
+            dq.append(time.monotonic())
+            return None
 
 
 class _HourQuota:
-    """content=full 的自然小时配额（quota_exempt 由调用方判断跳过）。"""
+    """content=full 的自然小时配额（quota_exempt 由调用方判断跳过）。
+
+    v0.1.12 补丁（复审 P2-1）：check-then-add 有 TOCTOU——并发波在 blocked 与
+    add 之间全部通过。改为 reserve(预扣 limit 上限)→检索→finalize(按实际篇数
+    修正)：配额账面在锁内原子推进，剩余不足一页时按剩余预扣放行本次。
+    """
 
     def __init__(self):
         self._counts: Dict[str, Tuple[str, int]] = {}
         self._lock = __import__("threading").Lock()
 
-    def blocked(self, key_id: str, limit: int) -> Optional[int]:
+    @staticmethod
+    def _hour() -> str:
+        return dt.datetime.now().strftime("%Y-%m-%d %H:00")
+
+    @staticmethod
+    def _retry_after() -> int:
+        now = dt.datetime.now()
+        nxt = (now.replace(minute=0, second=0, microsecond=0)
+               + dt.timedelta(hours=1))
+        return int((nxt - now).total_seconds()) + 1
+
+    def reserve(self, key_id: str, max_articles: int, limit: int) -> Tuple[Optional[int], int]:
+        """原子预扣 min(max_articles, 剩余) 篇。
+
+        返回 (None, 预扣数) 表示放行；(等待秒数, 0) 表示配额已满。
+        """
         with self._lock:
-            hk = dt.datetime.now().strftime("%Y-%m-%d %H:00")
+            hk = self._hour()
             slot = self._counts.get(key_id) or (hk, 0)
             if slot[0] != hk:
                 slot = (hk, 0)
             if slot[1] >= limit:
-                now = dt.datetime.now()
-                nxt = (now.replace(minute=0, second=0, microsecond=0)
-                       + dt.timedelta(hours=1))
-                return int((nxt - now).total_seconds()) + 1
-            return None
+                return self._retry_after(), 0
+            take = min(max_articles, limit - slot[1])
+            self._counts[key_id] = (hk, slot[1] + take)
+            return None, take
 
-    def add(self, key_id: str, articles: int) -> None:
+    def finalize(self, key_id: str, reserved: int, actual: int) -> None:
+        """检索完成后按实际交付篇数修正预扣（多扣的退回）。"""
         with self._lock:
-            hk = dt.datetime.now().strftime("%Y-%m-%d %H:00")
+            hk = self._hour()
             slot = self._counts.get(key_id) or (hk, 0)
             if slot[0] != hk:
-                slot = (hk, 0)
-            self._counts[key_id] = (hk, slot[1] + articles)
+                return                                  # 跨小时了：无需修正
+            back = max(0, reserved - actual)
+            self._counts[key_id] = (hk, max(0, slot[1] - back))
 
 
 def _parse_date(raw: str, name: str) -> dt.date:
@@ -284,18 +317,20 @@ def create_app(*, flush_interval: float = 30.0, usage_max_rows: int = 200) -> Fa
             raise _err(400, "invalid_argument", "date_from 晚于 date_to")
 
         limits = api_limits()
-        if content == "full" and not row.quota_exempt:
-            wait = quota.blocked(row.key_id, limits["full_hourly_quota"])
-            if wait is not None:
-                raise _err(429, "rate_limited",
-                           "全文返回小时配额已用完（每自然小时 "
-                           f"{limits['full_hourly_quota']} 篇）",
-                           retry_after=wait, limit=limits["full_hourly_quota"])
+        reserved = 0
         wait = minute.check(row.key_id, limits["rate_limit_per_minute"])
         if wait is not None:
             raise _err(429, "rate_limited",
                        f"分钟限流（{limits['rate_limit_per_minute']} 次/分钟）已到顶",
                        retry_after=wait, limit=limits["rate_limit_per_minute"])
+        if content == "full" and not row.quota_exempt:
+            wait, reserved = quota.reserve(row.key_id, FULL_LIMIT_MAX,
+                                           limits["full_hourly_quota"])
+            if wait is not None:
+                raise _err(429, "rate_limited",
+                           "全文返回小时配额已用完（每自然小时 "
+                           f"{limits['full_hourly_quota']} 篇）",
+                           retry_after=wait, limit=limits["full_hourly_quota"])
 
         try:
             result = search(scope, terms, mode=match, sort=sort,
@@ -304,11 +339,13 @@ def create_app(*, flush_interval: float = 30.0, usage_max_rows: int = 200) -> Fa
                             snippet_chars=snippet_chars, limit=limit, offset=offset,
                             session_factory=session_ro)
         except ValueError as e:
+            if reserved:
+                quota.finalize(row.key_id, reserved, 0)     # 未消费，退回预扣
             raise _err(400, "invalid_argument", str(e)) from e
 
         full_articles = len(result["items"]) if content == "full" else 0
-        if content == "full":
-            quota.add(row.key_id, full_articles)
+        if reserved:
+            quota.finalize(row.key_id, reserved, full_articles)
         usage.record(row.key_id)
         audit.record(row.key_id, full_articles)
 
