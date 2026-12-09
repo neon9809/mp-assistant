@@ -79,19 +79,24 @@ def categories_of(acc_id: int) -> List[str]:
 
 
 def _term_capsules() -> List[str]:
-    """两段式关键词胶囊：输入框拆词 + multiselect 展示/删除。返回最终词表。"""
+    """两段式关键词胶囊：输入框拆词 + multiselect 展示/删除。返回最终词表。
+
+    全部 session_state 改写都必须在对应控件实例化**之前**（实例化后再改同 key
+    会抛 StreamlitAPIException，浏览器实测踩过）；text_input 无 form 时 change
+    即提交，Enter 只是收焦点，所以上一轮输入在下一轮 run 开头处理。
+    """
     terms = list(st.session_state.get("search_terms", []))
-    raw = st.text_input("输入关键词（空格 / 逗号 / 顿号分隔，回车添加）",
-                        key="search_input", placeholder="如：科研 招生，回车确认")
-    if raw.strip():
-        added = [t for t in split_terms(raw) if t not in terms]
+    pending = str(st.session_state.get("search_input") or "")
+    if pending.strip():
+        added = [t for t in split_terms(pending) if t not in terms]
         if added:
             terms = terms + added
             st.session_state["search_terms"] = terms
-            st.session_state["search_input"] = ""
-            st.rerun()
-        st.session_state["search_input"] = ""
-    picked = st.multiselect("关键词（点 × 删除单个词）", options=terms, default=terms,
+            st.session_state["search_capsules"] = list(terms)   # 同步胶囊壳选中项
+        st.session_state["search_input"] = ""                   # 清空输入行
+    st.text_input("输入关键词（空格 / 逗号 / 顿号分隔，回车添加）",
+                  key="search_input", placeholder="如：科研 招生，回车确认")
+    picked = st.multiselect("关键词（点 × 删除单个词）", options=terms, default=None,
                             key="search_capsules", label_visibility="collapsed")
     if picked != terms:
         st.session_state["search_terms"] = list(picked)
