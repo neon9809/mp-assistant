@@ -48,7 +48,17 @@ CALIBER_DAILY_NOTE = ("自然日口径：按文章累计值逐日差分，发表
 CALIBER_D30_NOTE = "D30 生命周期口径：只使用完整走完 30 天窗口的成熟文章；未成熟文章另行展示 D1/D3/D7 曲线。"
 
 # 看板页面（v0.5.2）：前 5 个是导航页，「管理」是管理面板入口；哪些需要验证可见由 auth.totp_pages 配置
-PAGES = ["总览", "榜单", "关键词", "选题助手", "专题榜单", "系统状态", "管理"]
+# v0.1.12：页名常量——页面分支一律按常量判断，禁止再用 PAGES/NAV 的数字下标，
+# 否则往中间插页会让下标整体错位（检索页插入时踩过的坑）。
+PAGE_OVERVIEW = "总览"
+PAGE_RANK = "榜单"
+PAGE_KEYWORDS = "关键词"
+PAGE_TOPICS = "选题助手"
+PAGE_BOARDS = "专题榜单"
+PAGE_STATUS = "系统状态"
+PAGE_ADMIN = "管理"
+
+PAGES = [PAGE_OVERVIEW, PAGE_RANK, PAGE_KEYWORDS, PAGE_TOPICS, PAGE_BOARDS, PAGE_STATUS, PAGE_ADMIN]
 
 # 学期默认表（config.toml [periods] / 管理员面板未配置时的回退；v0.5.1 从 analysis 移入）
 DEFAULT_SEMESTERS = [

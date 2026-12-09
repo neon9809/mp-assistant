@@ -69,7 +69,20 @@ from mpan.analysis import (  # noqa: E402
     semester_list,
 )
 from mpan.config import load_config  # noqa: E402
-from mpan.constants import APP_EN, APP_NAME, APP_VER, CALIBER_D30_NOTE, PAGES, SCENES  # noqa: E402
+from mpan.constants import (  # noqa: E402
+    APP_EN,
+    APP_NAME,
+    APP_VER,
+    CALIBER_D30_NOTE,
+    PAGE_BOARDS,
+    PAGE_KEYWORDS,
+    PAGE_OVERVIEW,
+    PAGE_RANK,
+    PAGE_STATUS,
+    PAGE_TOPICS,
+    PAGES,
+    SCENES,
+)
 from mpan.db import Article, DailyAccount, SyncRun, SyncShard, SyncState, init_db, session  # noqa: E402
 from mpan.topics import ensure_nodes  # noqa: E402
 
@@ -409,19 +422,19 @@ if not accts:
 
 today = dt.date.today()
 NAV = PAGES[:-1]
-nav = st.segmented_control("导航", NAV, default=NAV[0], key="main_nav",
-                           label_visibility="collapsed") or NAV[0]
+nav = st.segmented_control("导航", NAV, default=PAGE_OVERVIEW, key="main_nav",
+                           label_visibility="collapsed") or PAGE_OVERVIEW
 if _locked(nav):
     locked_page(CONF, nav)
     st.stop()
 
 st.header(nav)
 view = "总榜"
-if nav in (NAV[1], NAV[4]):
+if nav in (PAGE_RANK, PAGE_BOARDS):
     view = st.segmented_control("榜单视图", RANK_VIEWS, default="总榜",
                                 key=f"rank_view_{nav}") or "总榜"
 
-has_period = nav in (NAV[0], NAV[2]) or (nav == NAV[1] and view != "增量榜")
+has_period = nav in (PAGE_OVERVIEW, PAGE_KEYWORDS) or (nav == PAGE_RANK and view != "增量榜")
 if has_period:
     PUB_MONTHS = months_with_data(acc_id)
     b_mode, b_val = st.columns(2)
@@ -450,16 +463,17 @@ if has_period:
         for name, s0, s1 in sems:
             if name == sem_label:
                 bounds, label = (s0, s1), name
-    df = load_rows(acc_id, *bounds, include_text=nav == NAV[2])
+    df = load_rows(acc_id, *bounds, include_text=nav == PAGE_KEYWORDS)
 else:
-    label = {NAV[1]: "截至最新统计日", NAV[3]: "未来选题窗口",
-             NAV[4]: "全历史专题", NAV[5]: "最近同步状态"}[nav]
+    # v0.1.12：.get 兜底——新增页面忘配 label 时只少一句文案，不再 KeyError 崩整页
+    label = {PAGE_RANK: "截至最新统计日", PAGE_TOPICS: "未来选题窗口",
+             PAGE_BOARDS: "全历史专题", PAGE_STATUS: "最近同步状态"}.get(nav, "全部文章")
 st.caption(f"{_disp(acc_name)} · {'模拟数据' if _is_mock(acc_name) else '真实账号'} · {label}")
 
 # ------------------------------------------------------------------ 总览
-if nav == NAV[0]:
-    if _locked(NAV[0]):
-        locked_page(CONF, NAV[0])
+if nav == PAGE_OVERVIEW:
+    if _locked(PAGE_OVERVIEW):
+        locked_page(CONF, PAGE_OVERVIEW)
     elif df.empty:
         st.info("该区间暂无统计。可切换时间范围，或前往管理工作区同步当前账号。")
         st.button("前往数据同步", key="empty_sync", on_click=open_management, args=("数据起点与同步",))
@@ -491,18 +505,18 @@ if nav == NAV[0]:
             st.plotly_chart(fans_line(ft))
 
 # ------------------------------------------------------------------ 榜单
-if nav == NAV[1]:
-    if _locked(NAV[1]):
-        locked_page(CONF, NAV[1])
+if nav == PAGE_RANK:
+    if _locked(PAGE_RANK):
+        locked_page(CONF, PAGE_RANK)
     elif has_period and df.empty:
         st.info("该区间暂无数据。")
     else:
         render_rank_views(df if has_period else pd.DataFrame(), acc_id, label, view=view)
 
 # ------------------------------------------------------------------ 专题榜单（v0.5.6）
-if nav == NAV[4]:
-    if _locked(NAV[4]):
-        locked_page(CONF, NAV[4])
+if nav == PAGE_BOARDS:
+    if _locked(PAGE_BOARDS):
+        locked_page(CONF, PAGE_BOARDS)
     else:
         boards = topic_boards(acc_id)
         if not boards:
@@ -525,9 +539,9 @@ if nav == NAV[4]:
                 render_rank_views(df_topic, acc_id, f"专题「{board_pick}」", only_ids=ids, view=view)
 
 # ------------------------------------------------------------------ 关键词
-if nav == NAV[2]:
-    if _locked(NAV[2]):
-        locked_page(CONF, NAV[2])
+if nav == PAGE_KEYWORDS:
+    if _locked(PAGE_KEYWORDS):
+        locked_page(CONF, PAGE_KEYWORDS)
     elif df.empty:
         st.info("该区间暂无数据。")
     else:
@@ -635,9 +649,9 @@ if nav == NAV[2]:
                     st.button("清空", key="kw_excl_clear", on_click=_clear_excl, type="tertiary")
 
 # ------------------------------------------------------------------ 选题助手
-if nav == NAV[3]:
-    if _locked(NAV[3]):
-        locked_page(CONF, NAV[3])
+if nav == PAGE_TOPICS:
+    if _locked(PAGE_TOPICS):
+        locked_page(CONF, PAGE_TOPICS)
     else:
         from mpan.topics import upcoming
         days = st.slider("未来天数", 14, 120, 45)
@@ -677,9 +691,9 @@ if nav == NAV[3]:
                     st.caption("今日 LLM 调用额度已用完，明日再试。")
 
 # ------------------------------------------------------------------ 系统状态
-if nav == NAV[5]:
-    if _locked(NAV[5]):
-        locked_page(CONF, NAV[5])
+if nav == PAGE_STATUS:
+    if _locked(PAGE_STATUS):
+        locked_page(CONF, PAGE_STATUS)
     else:
         s = session()
         try:
