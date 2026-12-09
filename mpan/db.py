@@ -228,6 +228,38 @@ class TopicBoardItem(Base):
     __table_args__ = (UniqueConstraint("board_id", "article_id", name="uq_topic_item"),)
 
 
+class ApiKey(Base):
+    """检索 API 密钥（v0.1.12）。明文只在创建时返回一次；库里只存 HMAC-SHA256。
+
+    校验走 key_id 唯一约束定位 + hmac.compare_digest（不用 Argon2：高熵随机令牌
+    无离线爆破风险，Argon2 逐条校验反而把未认证请求变成 CPU 放大器）。
+    列顺序与 alembic 版本 f4c2a90d1b7e 逐列一致——本仓 create_all 与 alembic
+    双路径建表，模型漂移会建出不同的表（tests/test_api_keys.py 有同构断言）。
+    """
+    __tablename__ = "api_keys"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    key_id: Mapped[str] = mapped_column(String(16))
+    secret_hash: Mapped[str] = mapped_column(String(64))
+    label: Mapped[str] = mapped_column(String(128), default="")
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now)
+    revoked_at: Mapped[Optional[dt.datetime]] = mapped_column(DateTime, nullable=True)
+    last_used_at: Mapped[Optional[dt.datetime]] = mapped_column(DateTime, nullable=True)
+    call_count: Mapped[int] = mapped_column(Integer, default=0)
+    quota_exempt: Mapped[bool] = mapped_column(Boolean, default=False)
+    __table_args__ = (UniqueConstraint("key_id", name="uq_api_keys_key_id"),)
+
+
+class ApiKeyAccount(Base):
+    """Key ↔ 账号多对多检索作用域；删 Key/删账号级联清理。"""
+    __tablename__ = "api_key_accounts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    api_key_id: Mapped[int] = mapped_column(
+        ForeignKey("api_keys.id", ondelete="CASCADE"), index=True)
+    account_id: Mapped[int] = mapped_column(
+        ForeignKey("accounts.id", ondelete="CASCADE"), index=True)
+    __table_args__ = (UniqueConstraint("api_key_id", "account_id", name="uq_api_key_account"),)
+
+
 def create_topic_board(name: str, account_id: int) -> TopicBoard:
     """创建专题榜单；同账号重名抛 ValueError。"""
     init_db()

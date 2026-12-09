@@ -27,7 +27,8 @@ sys.path.insert(0, str(ROOT))
 
 from mpan.config import audit_log, db_url, load_config  # noqa: E402
 
-CHECK_TABLES = ("accounts", "articles", "article_stats", "sync_shards")
+CHECK_TABLES = ("accounts", "articles", "article_stats", "sync_shards",
+                "api_keys", "api_key_accounts")
 
 
 def _db_path(*, for_restore: bool = False) -> Path:
