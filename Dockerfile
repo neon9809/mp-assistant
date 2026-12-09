@@ -6,9 +6,14 @@
 FROM python:3.12-slim AS builder
 WORKDIR /build
 
-# 依赖清单先行，代码变更时命中层缓存
+# 依赖清单先行，代码变更时命中层缓存。
+# PIP_INDEX_URL：国内部署本地构建时传镜像站加速（如
+#   docker compose build --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple migrate）；
+# 默认留空走官方源，CI（GHCR 构建）不受影响。
+ARG PIP_INDEX_URL=""
 COPY requirements.txt ./
-RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
+RUN pip install --no-cache-dir --prefix=/install --retries 10 --timeout 120 \
+    ${PIP_INDEX_URL:+--index-url "$PIP_INDEX_URL"} -r requirements.txt
 
 # ---------- 阶段 2：runtime ----------
 FROM python:3.12-slim AS runtime
