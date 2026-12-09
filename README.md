@@ -67,6 +67,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
 | 文档 | 内容 |
 |---|---|
+| [docs/API.md](docs/API.md) | 检索 API 调用文档（v0.1.12）：鉴权、参数、响应、限流、示例 |
 | [docs/PRD.md](docs/PRD.md) | 产品需求：背景、目标用户、功能需求、非目标、路线图 |
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | 部署：Docker / 源码、配置、安全初始化、备份、升级 |
 | [安全升级指南](docs/SECURITY_UPGRADE.md) | 旧令牌失效、已有密码保留、TOTP 兼容性与签名密钥轮换 |
