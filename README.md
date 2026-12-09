@@ -40,7 +40,7 @@ open http://localhost:8501
 
 默认从当前工作树构建 `localhost/mp-assistant:local`，三个服务共用，不拉取 GHCR 应用镜像。
 要部署发布版，请按[部署文档第 2 节](docs/DEPLOYMENT.md#2-docker-compose-部署推荐)显式选择
-`docker-compose.ghcr.yml` 和已验证的镜像摘要。两种方式默认都只监听 `127.0.0.1:8501`。
+`docker-compose.ghcr.yml` 和已验证的镜像摘要。两种方式默认看板只监听 `127.0.0.1:8501`；检索 API（v0.1.12 起的 api 服务）监听 `0.0.0.0:8502`，仅靠 API Key 鉴权，公网暴露需自行评估。
 
 ### 源码部署
 

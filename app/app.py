@@ -743,6 +743,17 @@ if nav == PAGE_STATUS:
                   help="本账号全部文章正文总字数；全文检索的全表扫描在 2000 万字内可用（超出需评估换全文索引）")
         # v0.1.7：接口每日配额显示（getApiQuota）+ 45009 配额耗尽警示
         if not _is_mock(acc_name):
+            # v0.1.13（待办 ⑥）：多账号共用同一 AppID 时配额按 AppID 共享，互挤
+            from mpan.appid_quota import duplicate_appid_accounts
+            dup = duplicate_appid_accounts(CONF.get("accounts", []))
+            if dup:
+                detail = "；".join(
+                    f"`{appid[:12]}…` → {'、'.join(names)}" if len(appid) > 12
+                    else f"`{appid}` → {'、'.join(names)}"
+                    for appid, names in dup.items())
+                st.warning(f"**多账号共用 AppID**：{detail}。官方接口每日配额按 AppID 共享，"
+                           "这些账号的同步会互相挤占配额（45009 风险），建议错峰同步或为高"
+                           "频账号单独申请 AppID。")
             acc_cfg = next((a for a in CONF.get("accounts", []) if a.get("name") == acc_name), {})
             if str(acc_cfg.get("appid", "") or "").strip() and str(acc_cfg.get("secret", "") or "").strip():
                 from mpan.wechat_client import get_api_quota

@@ -155,7 +155,7 @@ def render_search_page(acc_id: int, categories: List[str]) -> None:
         st.session_state["search_fingerprint"] = fingerprint
         st.session_state["search_offset"] = 0
     offset = int(st.session_state.get("search_offset", 0))
-    limit = PAGE_SIZE if content == "full" else 50
+    limit = PAGE_SIZE                      # 片段/全文统一每页 20（复审偏差 #3：对齐定稿）
     try:
         result = _cached_search(
             acc_id, tuple(terms), mode, sort,
