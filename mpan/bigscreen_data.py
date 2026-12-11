@@ -107,13 +107,17 @@ def _growth_board_items(s: Session, account_id: int, top_n: int = 10) -> List[Di
     return out
 
 
-def collect(s: Session, account: Account) -> Dict[str, Any]:
-    """聚合大屏全部数据。只读；任何子块失败都降级为空块，不整页 500。"""
+def collect(s: Session, account: Account, *, display_name: str = "") -> Dict[str, Any]:
+    """聚合大屏全部数据。只读；任何子块失败都降级为空块，不整页 500。
+
+    display_name：看板横幅同口径的显示名（settings 别名优先），空则用内部名。
+    """
     today = dt.date.today()
     rows_all = latest_stats(s, account.id, _ALL_TIME_START, today)
     latest = _latest_stat_date(s, account.id)
     as_of_d = latest or today          # 类型收窄：empty 分支不会用到聚合块
-    acc = {"id": account.id, "name": account.name, "mock": bool(account.mock)}
+    acc = {"id": account.id, "name": display_name or account.name,
+           "mock": bool(account.mock)}
 
     kpi: List[Dict[str, Any]] = []
     trend: List[Dict[str, Any]] = []

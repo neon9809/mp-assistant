@@ -235,3 +235,16 @@ render_admin_dialog("测试号", load_config())
     assert "大屏" in body
     assert at.button(key="bs_reset_token")
     assert any(b.label == "保存大屏配置" for b in at.button)   # 1.50 AppTest 无 .form 访问器
+
+
+def test_data_endpoint_uses_display_alias(seeded, token_env):
+    """页头账号名与看板横幅同口径：settings 别名优先，否则内部名（服务层解析）。"""
+    from mpan.config import load_settings
+    data = load_settings()
+    data["accounts"] = {"测试号": {"display_name": "别名展示"}}
+    save_settings(data)
+    with TestClient(token_env) as c:
+        body = c.get("/api/v1/bs/data", params={"token": TOKEN}).json()
+        assert body["account"]["name"] == "别名展示"
+        assert body["empty"] is False
+        assert body["account"]["id"] == seeded.id

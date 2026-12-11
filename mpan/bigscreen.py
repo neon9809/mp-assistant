@@ -154,7 +154,13 @@ def create_app() -> FastAPI:
             if acc is None:
                 payload = bigscreen_data.empty_payload(None)
             else:
-                payload = bigscreen_data.collect(s, acc)
+                # 显示名与看板横幅同口径（app._disp）：settings 别名优先，否则内部名
+                disp = acc.name
+                for a in load_config().get("accounts", []):
+                    if a.get("name") == acc.name and str(a.get("display_name", "") or "").strip():
+                        disp = str(a["display_name"]).strip()
+                        break
+                payload = bigscreen_data.collect(s, acc, display_name=disp)
         finally:
             s.close()
         payload["playback"] = {
