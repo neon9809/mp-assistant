@@ -214,3 +214,24 @@ def test_data_endpoint_with_seeded_db(seeded, token_env):
         assert body["empty"] is False
         assert body["account"]["name"] == seeded.name
         assert body["kpi"] and body["trend"]
+
+
+# ---------------------------------------------------------------- 管理面板「大屏」
+def test_admin_bigscreen_panel_renders(account, monkeypatch, unlock_admin):
+    """选「大屏」任务：面板渲染无异常、有地址与保存按钮（服务未运行时显示提示）。"""
+    from conftest import PROJECT_ROOT
+    from streamlit.testing.v1 import AppTest
+    monkeypatch.syspath_prepend(str(PROJECT_ROOT / "app"))
+    app = AppTest.from_string("""
+from admin_ui import render_admin_dialog
+from mpan.config import load_config
+render_admin_dialog("测试号", load_config())
+""")
+    at = unlock_admin(app.run())
+    assert not at.exception, at.exception
+    at.radio(key="admin_task").set_value("大屏").run()
+    assert not at.exception, at.exception
+    body = "\n".join(str(x.value) for x in list(at.markdown) + list(at.subheader) + list(at.caption))
+    assert "大屏" in body
+    assert at.button(key="bs_reset_token")
+    assert any(b.label == "保存大屏配置" for b in at.button)   # 1.50 AppTest 无 .form 访问器

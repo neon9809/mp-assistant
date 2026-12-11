@@ -40,21 +40,25 @@
     tierNow: ''
   };
 
-  var TIERS = [
-    { id: 'squarish', label: '偏方', test: function (ar) { return ar < 1.5; } },
-    { id: 'standard', label: '标准', test: function (ar) { return ar >= 1.5 && ar < 2.1; } },
-    { id: 'wide', label: '超宽', test: function (ar) { return ar >= 2.1 && ar < 3.7; } },
-    { id: 'band', label: '条带', test: function (ar) { return ar >= 3.7; } }
-  ];
   var STRIP_MAX_HEIGHT = 519;   // 与主题包 layout.strip.trigger.max_height_px 及 CSS 保持一致
 
   function currentTier() {
-    var ar = window.innerWidth / Math.max(1, window.innerHeight);
-    var tier = null;
-    for (var i = 0; i < TIERS.length; i++) if (TIERS[i].test(ar)) { tier = TIERS[i]; break; }
-    if (!tier) tier = TIERS[1];
-    var strip = tier.id === 'band' && window.innerHeight <= STRIP_MAX_HEIGHT;
-    return { id: tier.id, label: tier.label, strip: strip, ar: ar };
+    // 档位判定用 matchMedia 镜像 CSS 断言（同一真相源；innerWidth/innerHeight 在
+    // 部分仿真/嵌入环境下不跟随布局视口，CSS 媒体查询才是真正生效的那一侧）。
+    var mq = function (q) { return !!(window.matchMedia && window.matchMedia(q).matches); };
+    var strip = mq('(min-aspect-ratio: 37/10)') && mq('(max-height: ' + STRIP_MAX_HEIGHT + 'px)');
+    var id = 'standard', label = '标准';
+    if (strip) {
+      id = 'strip'; label = '条带降级';
+    } else if (mq('(min-aspect-ratio: 37/10)')) {
+      id = 'band'; label = '条带';
+    } else if (mq('(min-aspect-ratio: 21/10)')) {
+      id = 'wide'; label = '超宽';
+    } else if (mq('(max-aspect-ratio: 149/100)')) {
+      id = 'squarish'; label = '偏方';
+    }
+    return { id: id, label: label, strip: strip,
+             ar: window.innerWidth / Math.max(1, window.innerHeight) };
   }
 
   function tierConf() {
@@ -62,7 +66,8 @@
     var layout = (state.theme && state.theme.layout) || {};
     var tiers = layout.tiers || [];
     var conf = null;
-    for (var i = 0; i < tiers.length; i++) if (tiers[i].id === t.id) { conf = tiers[i]; break; }
+    var want = t.strip ? 'band' : t.id;     // 条带降级沿用条带全量档的收纳/字号配置
+    for (var i = 0; i < tiers.length; i++) if (tiers[i].id === want) { conf = tiers[i]; break; }
     return { tier: t, conf: conf || {} };
   }
 
@@ -196,6 +201,7 @@
   }
   if (window.addEventListener) {
     window.addEventListener('resize', function () {
+      applyKpiPolicy();          // 档位/KPI 政策即时重估（不等下一次数据轮询）
       Object.keys(state.charts).forEach(function (k) { scheduleResize(k); });
     });
   }
