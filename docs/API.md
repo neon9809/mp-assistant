@@ -1,4 +1,4 @@
-# 检索 API 调用文档（v0.1.13）
+# 检索 API 调用文档（v0.1.14）
 
 面向调用方（Agent、脚本、其他系统）的搜索接口完整说明。部署与运维见 `README.md`「检索 API」章节；本文只讲**怎么调**。
 
@@ -189,3 +189,30 @@ while True:
 - 单实例部署：分钟限流、认证失败限速与全文配额计数都在服务进程内存中，服务重启即清零；多 worker／多实例会各自计数，不能把配置值理解为全集群总限额。
 - API 调用统计按 `(key_id, 自然小时)` 聚合，记录次数和全文返回篇数，不记录搜索词；统计在内存中缓冲并定期批量写库，面板上的最近调用时间和次数可能略有延迟。
 - 默认 access log 关闭，避免含搜索词的 URL 落盘；如显式开启 `--access-log`，调用方仍不得用 URL 传 Key。
+
+## 7. 大屏服务 API（v0.1.14，端口 8503）
+
+大屏服务与检索 API 相互独立，鉴权用 `settings.json [bigscreen].token`（管理面板「大屏」可查看与重置）。支持 `Authorization: Bearer <token>` 与 URL `?token=`（大屏浏览器书签场景）。`/api/v1/health` 不鉴权（编排健康检查用）。错误契约与检索 API 相同。
+
+### `GET /api/v1/bs/data`
+
+大屏全部数据的聚合载荷（只读，不落任何调用记录）：
+
+| 字段 | 说明 |
+|---|---|
+| `account` | `{id, name, mock}`：大屏展示的账号（管理面板可选，默认第一个） |
+| `as_of` | 最新快照日（YYYY-MM-DD） |
+| `generated_at` | 载荷生成时间 |
+| `empty` | 无账号或无数据时 `true`（其余字段为空结构） |
+| `kpi` | 6 卡：`total/g1/g7/posts/posts30/finish`（含 `label/value/unit/subtitle`） |
+| `trend` | 近 30 天 `[{"date","reads","posts"}]`（自然日差分口径，负修订不计入 reads） |
+| `lifecycle` | 成熟文章生命周期中位 `[{"day","pct"}]`（pct = 占 D30 终值比例） |
+| `channels` | 阅读来源四大类 `[{"name","value","pct"}]` |
+| `tops` | 三榜轮播数据：`total`（阅读总榜）/ `growth`（7 日增量）/ `finish`（完读率，近 30 天发文且阅读≥50），各 Top10 |
+| `ticker` | 最新 10 篇发文（标题+日期+分类） |
+| `last_sync` | 该账号最近一次同步状态 |
+| `playback` | 行为参数：刷新/轮播秒数、夜间降亮度时段、低配降载开关（大屏端按此执行） |
+
+### `GET /api/v1/bs/theme`
+
+当前主题包（归一后的 JSON，`schema` 为 `mp-assistant.bigscreen-theme/1`）：`tokens`（视觉色板）、`echarts`（registerTheme 覆写段）、`layout`（档位/字号配置，缺省 = 单档标准纯流式）。响应含 `name / requested / source`（user=用户覆盖，factory=出厂，builtin=回退内置）与 `warnings`。大屏端轮询比对内容变化即自动重建，主题切换无需重启。

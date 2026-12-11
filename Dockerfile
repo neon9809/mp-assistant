@@ -34,6 +34,7 @@ COPY alembic.ini ./
 COPY scripts ./scripts
 COPY docker/entrypoint.sh /entrypoint.sh
 COPY config.example.toml ./
+COPY themes ./themes
 RUN chmod +x /entrypoint.sh && mkdir -p /app/data
 VOLUME ["/app/data"]
 

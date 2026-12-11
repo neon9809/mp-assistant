@@ -227,3 +227,16 @@ git pull && .venv/bin/pip install -r requirements.txt
 | 正文抓取失败 | 系统状态页看死信数；管理面板一键重置死信（多为文章被删除/链接失效） |
 | 登录不上 | TOTP 时间同步（手机时间偏差）；限流锁 15 分钟后自动解除 |
 | LLM 调不通 | 管理面板「LLM 配置」测试连接；Key 不回显，留空表示保持旧值 |
+| 大屏打不开（8503） | `docker compose logs bigscreen`；先查 `/api/v1/health`；401 表示令牌不对，到管理面板「大屏」复制新地址 |
+| 大屏改了配置/主题没生效 | 保存后按刷新间隔自动生效（约半分钟）；主题需为 `data/themes/*.json` 且校验通过，坏包会回退内置 mp-dark 并在审计日志留 `bigscreen-theme-fallback` |
+
+## 10. 大屏服务（v0.1.14，端口 8503）
+
+投在办公室/会议室大屏或电视上的无人值守展示页，与看板（8501）相互独立。
+
+- **启用**：compose 已含 `bigscreen` 服务（`docker-compose.ghcr.yml` 同步），`docker compose up -d bigscreen` 即可；首启自动生成只读令牌并落地出厂主题包。地址与大屏配置（展示账号/主题/节奏/夜间降亮度/低配降载）在管理面板「大屏」。
+- **令牌**：随 URL `?token=`（大屏浏览器书签一次输入长期有效），泄露一键重置；程序调用可用 `Authorization: Bearer`。令牌只读，仅能拉大屏聚合数据。
+- **主题包**：`data/themes/*.json` 优先于镜像内出厂 `themes/`；校验失败自动回退内置 mp-dark（审计日志 `bigscreen-theme-fallback`）。改主题文件无需重启——大屏端按刷新周期自动换肤。
+- **自适应**：同一页面按视口宽高比自动分五档（偏方/标准/超宽/条带全量/条带降级），档内纯流式栅格；4:3 到 32:9 通用，无需按屏幕定制模板。档位边界与字号在主题包 `layout` 段可调。
+- **大屏机常驻**：推荐 x86 mini PC + Chrome kiosk：`chrome --kiosk --no-first-run --user-data-dir=<独立目录> <大屏地址>`；Linux 主机层加 `xset s off -dpms noblank` 防息屏。页面自带亮屏补拉与每日 04:30 自动刷新自愈；22:00–07:00 自动降亮度（时段可在管理面板调）。
+- **低配设备**：先开「限 1 倍像素密度」与「关闭过渡动画」，仍卡再试「SVG 渲染器」；均为管理面板开关，保存即生效。
