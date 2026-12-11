@@ -57,6 +57,21 @@ _DEFAULTS: Dict[str, Any] = {
     "periods": {},
     "auth": {"totp_secret": "", "password": "", "debug_noauth": False,
              "totp_pages": list(PAGES)},   # v0.5.2：需要验证才可见的页面，默认全部；v0.5.3：session_hours 由信任令牌策略取代
+    # v0.1.14：大屏服务行为配置（视觉在主题包 themes/*.json；这里只管行为与暴露面）
+    "bigscreen": {
+        "token": "",                # 空 = 大屏服务首启自动生成并回写 settings.json
+        "account_name": "",         # 大屏展示的公众号；空 = 第一个账号
+        "active_theme": "mp-dark",
+        "refresh_seconds": 30,      # 数据轮询间隔
+        "carousel_seconds": 15,     # TOP 榜轮播间隔
+        "night_dim_enabled": True,
+        "night_dim_start": "22:00",
+        "night_dim_end": "07:00",
+        "public_host": "",          # 管理面板拼大屏完整地址用；空 = 只显示路径
+        "perf_dpr_1": False,        # 低配降载：canvas devicePixelRatio 限 1
+        "perf_svg": False,          # 低配降载：SVG 渲染器
+        "perf_no_animation": True,  # 数据更新不做过渡动画
+    },
 }
 
 
@@ -166,6 +181,9 @@ def load_config() -> Dict[str, Any]:
     conf["sync"] = {**(conf.get("sync") or {}), **(over.get("sync") or {})}
     conf["admin"] = {**(conf.get("admin") or {}), **(over.get("admin") or {})}
     conf["llm"] = {**_DEFAULTS["llm"], **(conf.get("llm") or {}), **(over.get("llm") or {})}
+    # v0.1.14：大屏行为配置三段合并（默认 ← config.toml ← settings.json）
+    conf["bigscreen"] = {**_DEFAULTS["bigscreen"],
+                         **(conf.get("bigscreen") or {}), **(over.get("bigscreen") or {})}
     if over.get("periods"):
         conf["periods"] = over["periods"]  # 学期起止：管理员面板维护，覆盖 config.toml
     # v0.5.2：[auth] 三段合并 默认值 ← config.toml ← settings.json。

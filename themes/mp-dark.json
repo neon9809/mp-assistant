@@ -1,0 +1,45 @@
+{
+  "schema": "mp-assistant.bigscreen-theme/1",
+  "name": "mp-dark",
+  "label": "深海蓝金（出厂默认）",
+  "tokens": {
+    "bg": "#081e32",
+    "panel": "#0e2c49",
+    "panel_border": "#1c4269",
+    "text": "#e8f1fa",
+    "text_dim": "#9db8d2",
+    "accent": "#0075c2",
+    "series": ["#0784c2", "#37b484", "#e2943d", "#6aa2d1", "#dc5221", "#bf9e6d"],
+    "font_family": "'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif"
+  },
+  "echarts": {
+    "backgroundColor": "transparent",
+    "textStyle": { "color": "#9db8d2" },
+    "legend": { "textStyle": { "color": "#9db8d2" } },
+    "tooltip": {
+      "backgroundColor": "#0e2c49",
+      "borderColor": "#1c4269",
+      "textStyle": { "color": "#e8f1fa" }
+    }
+  },
+  "layout": {
+    "mode": "tiered-fluid",
+    "tiers": [
+      { "id": "squarish", "max_ar": 1.5, "grid": "quad-2x2",
+        "kpi_max_cards": 4, "font": { "chart_base_px": 12 } },
+      { "id": "standard", "min_ar": 1.5, "max_ar": 2.1, "grid": "three-col",
+        "font": { "chart_base_px": 15 } },
+      { "id": "wide", "min_ar": 2.1, "max_ar": 3.7, "grid": "quad",
+        "font": { "chart_base_px": 16 } },
+      { "id": "band", "min_ar": 3.7, "grid": "quad-compact",
+        "kpi_max_cards": 4, "font": { "chart_base_px": 16, "kpi_value_px": 30 } }
+    ],
+    "strip": {
+      "trigger": { "min_ar": 3.7, "max_height_px": 519 },
+      "keep_modules": ["header", "kpi", "ticker"]
+    },
+    "chart_font": { "type": "clamp", "min_px": 10, "max_px": 22,
+                    "formula": "container_w / 64" },
+    "pie_label_min_width": 420
+  }
+}

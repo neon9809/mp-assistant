@@ -10,3 +10,4 @@ services:
   app: *release
   worker: *release
   api: *release
+  bigscreen: *release

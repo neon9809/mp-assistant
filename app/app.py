@@ -825,3 +825,17 @@ if nav == PAGE_STATUS:
                         ".sync-table td{padding:9px 10px;border-bottom:1px solid #EEF3F8;color:#182B49;}"
                         ".sync-table tr:hover td{background:#F7FAFD;}</style>" + html,
                         unsafe_allow_html=True)
+
+        # v0.1.14：大屏服务状态（地址与令牌在管理面板「大屏」，本页不展示 token）
+        import urllib.request as _ureq
+        try:
+            with _ureq.urlopen("http://127.0.0.1:8503/api/v1/health", timeout=2) as _r:
+                bs_ok = _r.status == 200
+        except Exception:
+            bs_ok = False
+        st.subheader("大屏服务")
+        if bs_ok:
+            st.success("运行中（端口 8503，只读令牌鉴权）· 地址与主题切换在管理面板「大屏」")
+        else:
+            st.info("未运行。compose 部署：docker compose up -d bigscreen；"
+                    "本地开发：python -m mpan.bigscreen。配置入口在管理面板「大屏」。")

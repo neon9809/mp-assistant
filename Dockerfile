@@ -39,6 +39,7 @@ VOLUME ["/app/data"]
 
 EXPOSE 8501
 EXPOSE 8502
+EXPOSE 8503
 
 # 默认起看板；worker / migrate 服务用 command 覆盖
 ENTRYPOINT ["/entrypoint.sh"]

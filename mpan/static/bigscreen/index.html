@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>公众号运营数据大屏</title>
+<!--
+  公众号运营数据大屏（mp-assistant v0.1.14）
+  布局系统：模板档 x 档内流式（无构建链、无框架，单文件 + 本地 echarts.min.js）。
+  档位按视口宽高比自动切换（整数比除式 + min-/max- 前缀媒体查询，老内核友好）：
+    squarish  AR < 1.5          4:3/5:4   主图 2x2，KPI 收 4 卡
+    standard  1.5 - 2.1（默认）  16:9/16:10 三栏，中部双图纵排（默认栅格，老内核保底）
+    wide      2.1 - 3.7         21:9-32:9  四列一行
+    band      >= 3.7 且高 >= 520  条带全量  四列紧凑
+    strip     >= 3.7 且高 < 520   条带降级  仅 页头 + KPI + 滚动条
+  行为参数（刷新/轮播/夜间降亮度/低配降载）由服务端 settings 下发，主题包只管视觉。
+-->
+<link rel="stylesheet" href="static/index.css">
+</head>
+<body>
+<div id="frame" data-tier="standard">
+  <header id="header">
+    <div class="hd-left">
+      <div class="brand-mark">析</div>
+      <div class="hd-title-wrap">
+        <h1 id="hd-title">公众号运营数据大屏</h1>
+        <div id="hd-sub" class="hd-sub">数据准备中</div>
+      </div>
+    </div>
+    <div class="hd-right">
+      <div class="hd-cell"><span class="hd-k">数据截止</span><span id="hd-asof" class="hd-v">—</span></div>
+      <div class="hd-cell"><span class="hd-k">刷新于</span><span id="hd-gen" class="hd-v">—</span></div>
+      <div class="hd-cell hd-clock"><span id="hd-clock">--:--:--</span></div>
+      <div class="hd-cell"><span id="hd-theme" class="hd-tag">—</span><span id="hd-tier" class="hd-tag tier">标准</span></div>
+    </div>
+  </header>
+
+  <section id="kpi" aria-label="核心指标"></section>
+
+  <main id="main">
+    <section id="channels" class="card"><h2 class="card-title">阅读来源构成</h2>
+      <div class="chart" id="chart-channels"></div>
+      <div class="card-empty" hidden></div>
+    </section>
+    <section id="mid1" class="card"><h2 class="card-title">近 30 天新增阅读趋势</h2>
+      <div class="chart" id="chart-trend"></div>
+      <div class="card-empty" hidden></div>
+    </section>
+    <section id="mid2" class="card"><h2 class="card-title">推送传播生命周期（成熟文章中位）</h2>
+      <div class="chart" id="chart-lifecycle"></div>
+      <div class="card-empty" hidden></div>
+    </section>
+    <section id="tops" class="card"><h2 class="card-title">榜单轮播</h2>
+      <div id="tops-tabs" class="tops-tabs"></div>
+      <div id="tops-body" class="tops-body"></div>
+    </section>
+  </main>
+
+  <footer id="ticker" aria-label="最新发文">
+    <span class="ticker-label">最新发文</span>
+    <div class="ticker-viewport"><div id="ticker-track" class="ticker-track"></div></div>
+  </footer>
+</div>
+
+<div id="night-dim"></div>
+<div id="empty-state" hidden>
+  <div class="es-box">
+    <div class="es-title">暂无展示数据</div>
+    <div class="es-sub">尚未配置公众号或还没有同步过数据；请到看板管理面板完成配置与同步。</div>
+  </div>
+</div>
+
+<script src="static/lib/echarts.min.js"></script>
+<script src="static/index.js"></script>
+</body>
+</html>

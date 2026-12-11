@@ -623,6 +623,142 @@ def _api_keys_panel() -> None:
                     st.rerun()
 
 
+def _bigscreen_panel(conf: dict) -> None:
+    """大屏配置（v0.1.14）：地址与令牌 / 展示账号 / 主题 / 行为节奏 / 低配降载。
+
+    视觉在主题包（data/themes/*.json），行为在 settings.json [bigscreen]；
+    保存即时生效——大屏端轮询 /api/v1/bs/theme 发现主题变化即重建，行为参数随
+    下一次 /api/v1/bs/data 下发。
+    """
+    import urllib.request
+
+    from mpan.bigscreen import bs_conf
+    from mpan.bigscreen_pack import DEFAULT_THEME_NAME, list_themes
+
+    cfg = bs_conf(conf)
+    st.subheader("大屏看板")
+    st.caption("大屏服务随 compose 的 bigscreen 服务运行（端口 8503）；本页只写配置，"
+               "改动保存后由大屏端自行生效，无需重启服务。")
+
+    # ---- 服务状态 ----
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8503/api/v1/health", timeout=2) as r:
+            ok = r.status == 200
+    except Exception:
+        ok = False
+    if ok:
+        st.success("大屏服务运行中（127.0.0.1:8503）")
+    else:
+        st.warning("未探测到大屏服务：compose 部署请确认 bigscreen 服务已启动；"
+                   "本地开发请运行 python -m mpan.bigscreen")
+
+    # ---- 地址与令牌 ----
+    st.markdown("**大屏地址**（浏览器打开后全屏 F11，或 kiosk 模式常驻）")
+    host = str(cfg.get("public_host") or "").strip()
+    token = str(cfg.get("token") or "")
+    path = f"/bigscreen?token={token}"
+    if host:
+        st.code(f"http://{host}:8503{path}", language=None)
+    else:
+        st.code(f"http://<服务器地址>:8503{path}", language=None)
+        st.caption("把 <服务器地址> 换成部署机的内网 IP 或域名；也可在下方填入"
+                   "「对外地址」后生成完整链接。token 只读、仅能看大屏数据，"
+                   "泄露后在下方一键重置。")
+
+    col1, col2 = st.columns([1, 3])
+    with col1:
+        if st.button("重置令牌", key="bs_reset_token"):
+            import secrets
+            data = load_settings()
+            bs = data.get("bigscreen") or {}
+            bs["token"] = secrets.token_urlsafe(24)
+            data["bigscreen"] = bs
+            save_settings(data)
+            audit_log("bigscreen-config", "重置大屏只读令牌（旧令牌立即失效）")
+            st.success("令牌已重置，旧地址立即失效；请复制新地址重新打开大屏。")
+            st.rerun()
+    with col2:
+        st.caption("提示：重置后所有已打开的大屏页面会在下次拉数（约 30 秒）时收到 401，"
+                   "需换用新地址。")
+
+    # ---- 表单 ----
+    account_names = [a.get("name", "") for a in conf.get("accounts", [])]
+    with st.form("bs_form"):
+        st.markdown("**展示账号**")
+        acc_choice = st.selectbox(
+            "大屏展示的公众号",
+            ["（默认第一个账号）"] + account_names,
+            index=(["（默认第一个账号）"] + account_names).index(
+                cfg.get("account_name") or "（默认第一个账号）")
+            if (cfg.get("account_name") or "（默认第一个账号）") in
+            (["（默认第一个账号）"] + account_names) else 0,
+            key="bs_account")
+        st.markdown("**主题**")
+        names = [t["name"] for t in list_themes()]
+        theme_choice = st.selectbox(
+            "主题包（data/themes/ 下的文件；切换保存后大屏约半分钟内自动换肤）",
+            names,
+            index=names.index(cfg.get("active_theme") or DEFAULT_THEME_NAME)
+            if (cfg.get("active_theme") or DEFAULT_THEME_NAME) in names else 0,
+            key="bs_theme")
+        st.markdown("**节奏**")
+        c1, c2 = st.columns(2)
+        refresh = c1.number_input("数据刷新间隔（秒）", min_value=5, max_value=3600,
+                                  value=int(cfg.get("refresh_seconds") or 30), key="bs_refresh")
+        carousel = c2.number_input("榜单轮播间隔（秒）", min_value=3, max_value=600,
+                                   value=int(cfg.get("carousel_seconds") or 15), key="bs_carousel")
+        st.markdown("**夜间降亮度**")
+        c3, c4, c5 = st.columns([1, 1, 1])
+        night_on = c3.checkbox("启用（到点自动降低亮度，防夜间刺眼）",
+                               value=bool(cfg.get("night_dim_enabled", True)), key="bs_night_on")
+        night_start = c4.text_input("开始", value=str(cfg.get("night_dim_start") or "22:00"),
+                                    key="bs_night_start")
+        night_end = c5.text_input("结束", value=str(cfg.get("night_dim_end") or "07:00"),
+                                  key="bs_night_end")
+        st.markdown("**低配降载（默认关闭；大屏机出现卡顿再逐项打开）**")
+        c6, c7, c8 = st.columns(3)
+        dpr1 = c6.checkbox("限 1 倍像素密度", value=bool(cfg.get("perf_dpr_1")), key="bs_dpr1")
+        svg = c7.checkbox("SVG 渲染器", value=bool(cfg.get("perf_svg")), key="bs_svg")
+        noanim = c8.checkbox("关闭过渡动画", value=bool(cfg.get("perf_no_animation", True)),
+                             key="bs_noanim")
+        public_host = st.text_input("对外地址（仅用于拼接上方完整链接，如 192.168.1.10 或 bs.example.edu.cn）",
+                                    value=host, key="bs_host")
+        saved = st.form_submit_button("保存大屏配置")
+
+    if saved:
+        acc_name_save = "" if acc_choice == "（默认第一个账号）" else acc_choice
+        import re as _re
+        valid = True
+        for label, val, pat in (("夜间开始", night_start, r"^\d{1,2}:\d{2}$"),
+                                ("夜间结束", night_end, r"^\d{1,2}:\d{2}$")):
+            if not _re.match(pat, val.strip()):
+                st.error(f"{label} 需为 HH:MM 格式，收到 {val!r}；未保存")
+                valid = False
+        if not valid:
+            return
+        data = load_settings()
+        bs = data.get("bigscreen") or {}
+        bs.update({
+            "account_name": acc_name_save,
+            "active_theme": theme_choice,
+            "refresh_seconds": int(refresh),
+            "carousel_seconds": int(carousel),
+            "night_dim_enabled": bool(night_on),
+            "night_dim_start": night_start.strip(),
+            "night_dim_end": night_end.strip(),
+            "perf_dpr_1": bool(dpr1),
+            "perf_svg": bool(svg),
+            "perf_no_animation": bool(noanim),
+            "public_host": public_host.strip(),
+        })
+        data["bigscreen"] = bs
+        save_settings(data)
+        audit_log("bigscreen-config",
+                  f"更新大屏配置：账号={acc_name_save or '默认'} 主题={theme_choice} "
+                  f"刷新={int(refresh)}s 轮播={int(carousel)}s 夜间={'开' if night_on else '关'}")
+        st.success("已保存；大屏端下一次拉数（按刷新间隔）自动生效。")
+
+
 def render_admin_dialog(acc_name: str, conf: dict):
     """通过门禁后，仅执行选中的管理任务。"""
     # v0.1.2：加了 gate_configured 条件——fresh start（未配置任何认证）时不再出现
@@ -662,7 +798,7 @@ def render_admin_dialog(acc_name: str, conf: dict):
                  "2. 切到目标账号，在「数据起点与同步」设置起点并立即补跑。\n"
                  "3. 同步完成后查看看板，在「专题榜单」整理文章，或在「报告导出」下载月报。")
     task = st.radio("选择管理任务", ["公众号凭据", "数据起点与同步", "关键词排除", "学期起止",
-                                   "专题榜单", "API 密钥", "报告导出", "LLM 配置", "安全"],
+                                   "专题榜单", "API 密钥", "报告导出", "LLM 配置", "大屏", "安全"],
                     horizontal=True, key="admin_task")
 
     if task == "公众号凭据":
@@ -1154,6 +1290,9 @@ def render_admin_dialog(acc_name: str, conf: dict):
 
     elif task == "API 密钥":
         _api_keys_panel()
+
+    elif task == "大屏":
+        _bigscreen_panel(conf)
 
     # ---------------------------------------------------------------- 报告导出（v0.5.4）
     elif task == "报告导出":

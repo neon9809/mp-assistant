@@ -79,6 +79,32 @@ services:
       retries: 3
       start_period: 10s
 
+  # 大屏服务（v0.1.14）：/bigscreen 静态页 + /api/v1/bs/{theme,data}，URL 只读 token 鉴权。
+  # 主题包在 data/themes/*.json（出厂 themes/ 首启自动落地）；行为配置在管理面板「大屏」。
+  # 必须 python -m mpan.bigscreen 单实例运行（token 首启生成后回写 settings.json，多实例会互踩）。
+  bigscreen:
+    image: *local_image
+    pull_policy: never
+    command: ["python", "-m", "mpan.bigscreen", "--host", "0.0.0.0", "--port", "8503"]
+    ports:
+      - "0.0.0.0:8503:8503"
+    volumes:
+      - ./data:/app/data
+      - ./config:/app/config:ro
+    environment:
+      - TZ=Asia/Shanghai
+      - MPAN_SKIP_MIGRATE=1
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://localhost:8503/api/v1/health',timeout=3).status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
 # 备份：宿主机 cron 每天跑  docker compose exec -T app python scripts/backup_db.py 14
 #（脚本内含恢复校验；不再依赖 sqlite3 CLI）
 # 恢复旧备份 = 其后新建的 API Key 丢失、已吊销 Key 复活，恢复后须人工核对密钥列表
