@@ -641,13 +641,21 @@ def _bigscreen_panel(conf: dict) -> None:
                "改动保存后由大屏端自行生效，无需重启服务。")
 
     # ---- 服务状态 ----
-    try:
-        with urllib.request.urlopen("http://127.0.0.1:8503/api/v1/health", timeout=2) as r:
-            ok = r.status == 200
-    except Exception:
-        ok = False
+    # compose 下 app 容器的 127.0.0.1 不可达 bigscreen 容器：按候选表依次探测
+
+    from mpan.bigscreen import bigscreen_health_urls
+
+    ok = False
+    for _url in bigscreen_health_urls(conf):
+        try:
+            with urllib.request.urlopen(_url, timeout=2) as r:
+                ok = r.status == 200
+        except Exception:
+            ok = False
+        if ok:
+            break
     if ok:
-        st.success("大屏服务运行中（127.0.0.1:8503）")
+        st.success("大屏服务运行中（端口 8503，只读令牌鉴权）")
     else:
         st.warning("未探测到大屏服务：compose 部署请确认 bigscreen 服务已启动；"
                    "本地开发请运行 python -m mpan.bigscreen")
@@ -729,8 +737,8 @@ def _bigscreen_panel(conf: dict) -> None:
         acc_name_save = "" if acc_choice == "（默认第一个账号）" else acc_choice
         import re as _re
         valid = True
-        for label, val, pat in (("夜间开始", night_start, r"^\d{1,2}:\d{2}$"),
-                                ("夜间结束", night_end, r"^\d{1,2}:\d{2}$")):
+        for label, val, pat in (("夜间开始", night_start, r"^([01]?\d|2[0-3]):[0-5]\d$"),
+                                ("夜间结束", night_end, r"^([01]?\d|2[0-3]):[0-5]\d$")):
             if not _re.match(pat, val.strip()):
                 st.error(f"{label} 需为 HH:MM 格式，收到 {val!r}；未保存")
                 valid = False

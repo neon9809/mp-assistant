@@ -159,15 +159,27 @@ def _normalize_layout(raw: Any, errors: List[str]) -> Dict[str, Any]:
                 continue
             tier: Dict[str, Any] = {"id": str(t.get("id", ""))}
             tier.update({k: t[k] for k in _TIER_DEFAULTS if k in t})
-            f = t.get("font")
-            if isinstance(f, dict):
-                tier["font"] = dict(tier.get("font") or {})
-                tier["font"].update({k: v for k, v in f.items()
-                                     if k in ("chart_base_px", "kpi_value_px")
-                                     and isinstance(v, (int, float)) and 6 <= v <= 64})
+            if "grid" in tier and tier["grid"] not in ("three-col", "quad",
+                                                       "quad-2x2", "quad-compact"):
+                errors.append(f"layout.tiers[{i}].grid 非法值 {tier['grid']!r}，已回默认")
+                tier["grid"] = _TIER_DEFAULTS["grid"]
+            if "kpi_max_cards" in tier:
+                kv = tier["kpi_max_cards"]
+                if not (isinstance(kv, int) and not isinstance(kv, bool) and 2 <= kv <= 8):
+                    errors.append(f"layout.tiers[{i}].kpi_max_cards 需 2-8 整数，已回默认")
+                    tier["kpi_max_cards"] = _TIER_DEFAULTS["kpi_max_cards"]
+            # font 白名单重建（只增不删会让非法键/越界值穿透归一输出）
+            tier["font"] = {}
+            if isinstance(t.get("font"), dict):
+                tier["font"] = {k: v for k, v in t["font"].items()
+                                if k in ("chart_base_px", "kpi_value_px")
+                                and isinstance(v, (int, float))
+                                and not isinstance(v, bool)
+                                and 6 <= v <= 64}
             for k in ("min_ar", "max_ar"):
                 v = tier.get(k)
-                if v is not None and not (isinstance(v, (int, float)) and 0.5 <= v <= 10):
+                if v is not None and not (isinstance(v, (int, float)) and not isinstance(v, bool)
+                                          and 0.5 <= v <= 10):
                     errors.append(f"layout.tiers[{i}].{k} 超出 0.5-10，已清空")
                     tier[k] = None
             if tier.get("min_ar") is not None and tier.get("max_ar") is not None \
@@ -279,12 +291,16 @@ def ensure_factory_theme() -> None:
         return
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
+        text = json.dumps(BUILT_IN, ensure_ascii=False, indent=2)
         factory = _root() / "themes" / f"{DEFAULT_THEME_NAME}.json"
         if factory.is_file():
-            text = factory.read_text(encoding="utf-8")
-            json.loads(text)                       # 出厂文件必须合法，坏则不落地
-        else:
-            text = json.dumps(BUILT_IN, ensure_ascii=False, indent=2)
+            try:
+                candidate = factory.read_text(encoding="utf-8")
+                json.loads(candidate)              # 出厂文件必须合法
+                text = candidate
+            except (OSError, ValueError):          # 坏 JSON（ValueError 系）不炸启动，落内置
+                audit_log("bigscreen-theme-init",
+                          "出厂主题文件损坏，已按内置默认落地 data/themes 副本")
         target.write_text(text, encoding="utf-8")
         audit_log("bigscreen-theme-init",
                   f"出厂主题已落地 {target.name}（{dt.datetime.now():%Y-%m-%d %H:%M}）")

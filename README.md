@@ -143,7 +143,7 @@ mpan/bigscreen_data.py  大屏数据聚合（复用榜单口径）
 
 1. 管理面板 →「大屏」：展示账号、主题、刷新/轮播节奏、夜间降亮度时段都在这里配；页面直接给出带令牌的大屏地址，浏览器打开后 F11 全屏或以 kiosk 模式常驻（`chrome --kiosk <地址>`）。
 2. 令牌随 URL（`?token=`，只读、仅能看大屏聚合数据），泄露在管理面板一键重置；程序调用可改用 `Authorization: Bearer <token>`。
-3. 主题包是 `data/themes/*.json`（出厂 `mp-dark`，首启自动落地到 data/themes 供直接改副本）；校验失败自动回退内置默认并写审计日志，不会白屏。
+3. 主题包是 `data/themes/*.json`（出厂 `mp-dark`，首启自动落地到 data/themes 供直接改副本）；校验失败自动回退内置默认并写审计日志，不会白屏。当前生效键：`tokens`、`echarts`、`layout.chart_font`、`layout.tiers[].kpi_max_cards`；`layout` 其余键（`tiers[].grid/font`、`strip`、`pie_label_min_width`）已纳入 schema 校验、向前兼容保留，后续版本接线——改它们暂不生效。
 
 ### 自适应流式布局
 

@@ -827,12 +827,19 @@ if nav == PAGE_STATUS:
                         unsafe_allow_html=True)
 
         # v0.1.14：大屏服务状态（地址与令牌在管理面板「大屏」，本页不展示 token）
+        # compose 下本容器 127.0.0.1 不可达 bigscreen 容器：按候选表依次探测
         import urllib.request as _ureq
-        try:
-            with _ureq.urlopen("http://127.0.0.1:8503/api/v1/health", timeout=2) as _r:
-                bs_ok = _r.status == 200
-        except Exception:
-            bs_ok = False
+
+        from mpan.bigscreen import bigscreen_health_urls as _burls
+        bs_ok = False
+        for _u in _burls(CONF):
+            try:
+                with _ureq.urlopen(_u, timeout=2) as _r:
+                    bs_ok = _r.status == 200
+            except Exception:
+                bs_ok = False
+            if bs_ok:
+                break
         st.subheader("大屏服务")
         if bs_ok:
             st.success("运行中（端口 8503，只读令牌鉴权）· 地址与主题切换在管理面板「大屏」")

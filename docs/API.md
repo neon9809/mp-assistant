@@ -205,7 +205,7 @@ while True:
 | `generated_at` | 载荷生成时间 |
 | `empty` | 无账号或无数据时 `true`（其余字段为空结构） |
 | `kpi` | 6 卡：`total/g1/g7/posts/posts30/finish`（含 `label/value/unit/subtitle`） |
-| `trend` | 近 30 天 `[{"date","reads","posts"}]`（自然日差分口径，负修订不计入 reads） |
+| `trend` | 近 30 天 `[{"date","reads","posts"}]`（自然日差分口径，负修订不计入 reads；窗口锚定最新快照日）。注意：`kpi` 里「近 30 天发文 / 完读率中位」按真实日历窗口计算，与趋势的快照日锚点在同步停摆时会轻微错位（同步恢复即归位） |
 | `lifecycle` | 成熟文章生命周期中位 `[{"day","pct"}]`（pct = 占 D30 终值比例） |
 | `channels` | 阅读来源四大类 `[{"name","value","pct"}]` |
 | `tops` | 三榜轮播数据：`total`（阅读总榜）/ `growth`（7 日增量）/ `finish`（完读率，近 30 天发文且阅读≥50），各 Top10 |

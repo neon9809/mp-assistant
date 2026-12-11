@@ -45,6 +45,17 @@ def bs_conf(conf: Dict[str, Any] | None = None) -> Dict[str, Any]:
     return conf.get("bigscreen") or {}
 
 
+# 健康探测候选：本机直连 → compose 服务名（app 容器内 127.0.0.1 不可达 bigscreen 容器）
+DEFAULT_HEALTH_URLS = ("http://127.0.0.1:8503/api/v1/health",
+                       "http://bigscreen:8503/api/v1/health")
+
+
+def bigscreen_health_urls(conf: Dict[str, Any] | None = None) -> tuple:
+    """健康探测地址列表。settings [bigscreen].health_url 非空则只用它。"""
+    url = str(bs_conf(conf).get("health_url") or "").strip()
+    return (url,) if url else DEFAULT_HEALTH_URLS
+
+
 def ensure_token(conf: Dict[str, Any] | None = None) -> str:
     """token 空缺时生成并落盘 settings.json（幂等；并发写由原子替换兜底）。"""
     cfg = bs_conf(conf)
@@ -114,7 +125,9 @@ def create_app() -> FastAPI:
         qp_token = request.query_params.get("token")
         if qp_token:
             supplied = supplied or qp_token.strip()
-        if not expect or not supplied or not hmac.compare_digest(supplied, expect):
+        # bytes 比较：str 版 compare_digest 对非 ASCII 抛 TypeError（500 旁路 401 契约）
+        if not expect or not supplied or \
+                not hmac.compare_digest(supplied.encode("utf-8"), expect.encode("utf-8")):
             time.sleep(UNAUTHORIZED_DELAY_S)
             raise _BsError(401, "unauthorized",
                            "大屏令牌无效：在管理面板「大屏」获取带 token 的大屏地址")

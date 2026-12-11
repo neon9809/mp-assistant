@@ -52,7 +52,8 @@
       id = 'strip'; label = '条带降级';
     } else if (mq('(min-aspect-ratio: 37/10)')) {
       id = 'band'; label = '条带';
-    } else if (mq('(min-aspect-ratio: 21/10)')) {
+    } else if (mq('(min-aspect-ratio: 21/10)') && mq('(max-aspect-ratio: 369/100)')) {
+      // 上界与 CSS W 档同值镜像：[3.69, 3.7) 缝隙里 JS/CSS 同落标准档，角标不说谎
       id = 'wide'; label = '超宽';
     } else if (mq('(max-aspect-ratio: 149/100)')) {
       id = 'squarish'; label = '偏方';
@@ -506,7 +507,7 @@
     var tw = track.scrollWidth;
     if (!document.hidden && tw > vw && vw > 0) {
       if (!tickerLast) tickerLast = ts;
-      var dt = ts - tickerLast;
+      var dt = Math.min(ts - tickerLast, 100);   // 帧差钳制：长隐藏回可见首帧不大跳
       tickerLast = ts;
       tickerX -= dt * 0.055;                              // 约 55px/s
       var half = tw / 2;
@@ -537,8 +538,10 @@
 
   /* ---------------- 数据轮询（setTimeout 链，单飞） ---------------- */
   var stopped = false;
+  var pollBusy = false;          // in-flight 守卫：亮屏补拉与排队中的旧跳并发时只保留一条链
   function poll() {
-    if (stopped) return;
+    if (stopped || pollBusy) return;
+    pollBusy = true;
     fetchJSON(API.data, 15000).then(function (data) {
       state.backoffMs = 0;
       if (data.playback) state.playback = data.playback;
@@ -549,7 +552,12 @@
       console.warn('[bigscreen] 数据拉取失败，' + Math.round(state.backoffMs / 1000) + 's 后重试：', e);
       $('hd-gen').textContent = '拉取失败，重试中';
     }).then(function () {
+      pollBusy = false;
       if (stopped) return;
+      // 低配降载开关变化 → 重建实例（devicePixelRatio/renderer 定格于 init，换值必须重建）
+      var perfRaw = JSON.stringify(state.playback.perf || {});
+      if (state.lastPerfRaw !== undefined && perfRaw !== state.lastPerfRaw) buildCharts(true);
+      state.lastPerfRaw = perfRaw;
       var iv = state.backoffMs || (state.playback.refresh_seconds || 30) * 1000;
       setTimeout(poll, iv);
     });

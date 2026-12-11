@@ -57,9 +57,10 @@ _DEFAULTS: Dict[str, Any] = {
     "periods": {},
     "auth": {"totp_secret": "", "password": "", "debug_noauth": False,
              "totp_pages": list(PAGES)},   # v0.5.2：需要验证才可见的页面，默认全部；v0.5.3：session_hours 由信任令牌策略取代
-    # v0.1.14：大屏服务行为配置（视觉在主题包 themes/*.json；这里只管行为与暴露面）
+    # v0.1.14：大屏行为配置（视觉在主题包 themes/*.json；这里只管行为与暴露面）
     "bigscreen": {
         "token": "",                # 空 = 大屏服务首启自动生成并回写 settings.json
+        "health_url": "",           # 健康探测地址；空 = 依次尝试 本机 → compose 服务名
         "account_name": "",         # 大屏展示的公众号；空 = 第一个账号
         "active_theme": "mp-dark",
         "refresh_seconds": 30,      # 数据轮询间隔

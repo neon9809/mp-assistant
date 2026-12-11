@@ -248,3 +248,53 @@ def test_data_endpoint_uses_display_alias(seeded, token_env):
         assert body["account"]["name"] == "别名展示"
         assert body["empty"] is False
         assert body["account"]["id"] == seeded.id
+
+
+# ---------------------------------------------------------------- 复审修补回归
+def test_non_ascii_token_is_401_not_500(token_env):
+    """compare_digest 走 bytes：query 带非 ASCII 也必须出 401 契约（P2-5）。"""
+    with TestClient(token_env) as c:
+        r = c.get("/api/v1/bs/data", params={"token": "测试令牌"})
+        assert r.status_code == 401
+        assert r.json()["error"]["code"] == "unauthorized"
+
+
+def test_normalize_layout_rejects_dirty_font_grid_cards():
+    """归一输出必须干净：font 白名单重建、grid 枚举、kpi_max_cards 范围（P2-3）。"""
+    from mpan.bigscreen_pack import _normalize_layout
+    raw = {"tiers": [{"id": "standard", "min_ar": 1.5, "max_ar": 2.1,
+                      "grid": "bogus", "kpi_max_cards": 99,
+                      "font": {"chart_base_px": 999, "evil": 1}}]}
+    errors: list = []
+    out = _normalize_layout(raw, errors)
+    tier = out["tiers"][0]
+    assert tier["grid"] == "three-col"
+    assert tier["kpi_max_cards"] == 6
+    assert tier["font"] == {}
+    assert any("grid" in e for e in errors)
+
+
+def test_health_urls_default_and_override():
+    """探测候选表：缺省 本机→compose 服务名；health_url 非空则只用它（P1-1）。"""
+    from mpan.bigscreen import DEFAULT_HEALTH_URLS, bigscreen_health_urls
+    assert bigscreen_health_urls({}) == DEFAULT_HEALTH_URLS
+    assert len(DEFAULT_HEALTH_URLS) == 2
+    assert any("bigscreen:8503" in u for u in DEFAULT_HEALTH_URLS)
+    assert bigscreen_health_urls({"bigscreen": {"health_url": "http://probe:9/api"}}) == ("http://probe:9/api",)
+
+
+def test_ensure_factory_theme_survives_corrupt_factory(tmp_path):
+    """出厂主题文件损坏时落地内置默认，服务不崩（P2-4）。"""
+    import json as _json
+
+    from mpan.bigscreen_pack import BUILT_IN, DEFAULT_THEME_NAME
+    from mpan.config import _root
+    factory = _root() / "themes" / f"{DEFAULT_THEME_NAME}.json"
+    factory.parent.mkdir(parents=True, exist_ok=True)
+    factory.write_text("{ broken json", encoding="utf-8")
+    target = _root() / "data" / "themes" / f"{DEFAULT_THEME_NAME}.json"
+    if target.exists():
+        target.unlink()
+    ensure_factory_theme()
+    data = _json.loads(target.read_text(encoding="utf-8"))     # 落地的是内置默认的序列化
+    assert data["schema"] == BUILT_IN["schema"]
