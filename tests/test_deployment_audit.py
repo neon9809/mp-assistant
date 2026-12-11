@@ -72,6 +72,10 @@ def test_offline_restore_cli(tmp_path):
     with closing(sqlite3.connect(db)) as con:
         con.execute("update marker set value='live'")
         con.commit()
+    # macOS 的 WAL 库最后一个连接正常关闭也不删 -wal/-shm 旁文件；这里清掉真实旁文件，
+    # 让下面用假 sidecar 精确控制「有旁文件必须拒绝恢复」的测试条件。
+    for suffix in ("-wal", "-shm"):
+        Path(f"{db}{suffix}").unlink(missing_ok=True)
     original = db.read_bytes()
     bad = tmp_path / "bad.gz"
     for payload in (None, archive.read_bytes()[:-5], gzip.compress(b"not sqlite"), gzip.compress(b"")):
