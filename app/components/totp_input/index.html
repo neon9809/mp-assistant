@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<!--
+  totp_input：输满 6 位自动提交的动态验证码输入框（mp-assistant v0.5.2）。
+  静态自定义组件（无需构建）：通过 Streamlit 组件消息协议与后端通信——
+    componentReady(apiVersion=1) → 等待 render(args.label / theme) → 输满 6 位 setComponentValue(value)。
+  后端收到值即触发 rerun 并在 Python 侧用 pyotp 校验；组件本身不接触密钥。
+  协议参考 streamlit-component-lib（消息名以 Streamlit 1.50 前端为准：streamlit:setComponentValue）。
+-->
+<style>
+  html, body { margin: 0; padding: 0; background: transparent; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  .lbl { display: block; font-size: 14px; color: #31333F; margin: 0 0 6px 1px; visibility: hidden; }
+  .lbl.show { visibility: visible; }
+  input {
+    width: 100%; box-sizing: border-box; height: 44px;
+    border: 1px solid #C8CDD4; border-radius: 8px; background: #FFFFFF;
+    padding: 0 12px; font-size: 22px; letter-spacing: .45em; text-indent: .45em;
+    text-align: center; outline: none; font-variant-numeric: tabular-nums; color: #31333F;
+    transition: border-color .12s, box-shadow .12s;
+  }
+  input::placeholder { color: #9AA3AF; letter-spacing: .08em; text-indent: 0; font-size: 15px; }
+  input:focus { border-color: #1D5FAD; box-shadow: 0 0 0 3px rgba(29, 95, 173, .15); }
+</style>
+</head>
+<body>
+  <label class="lbl" id="lbl"></label>
+  <input id="otp" inputmode="numeric" autocomplete="off" maxlength="6" spellcheck="false">
+
+<script>
+(function () {
+  var API_VERSION = 1;
+  function send(type, data) {
+    window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, data || {}), "*");
+  }
+  function setFrameHeight(px) {
+    send("streamlit:setFrameHeight", { height: px });
+    try { window.parent.parent.postMessage({ type: "streamlit:setFrameHeight", height: px }, "*"); } catch (_) {}
+  }
+
+  var lbl = document.getElementById("lbl");
+  var input = document.getElementById("otp");
+
+  function updateHeight() {
+    // 高度 = 标签（可能换行）+ 间距 + 输入框；标签变长或窗口变窄时重新上报，避免裁切
+    var px = Math.ceil(lbl.classList.contains("show") ? lbl.offsetHeight + 8 + input.offsetHeight
+                                                       : input.offsetHeight) + 6;
+    setFrameHeight(px);
+  }
+
+  // 主题与参数来自父窗口的 render 消息
+  window.addEventListener("message", function (e) {
+    var d = e.data;
+    if (!d || d.type !== "streamlit:render") return;
+    var args = d.args || {};
+    if (args.label) { lbl.textContent = args.label; lbl.classList.add("show"); }
+    updateHeight();
+    requestAnimationFrame(updateHeight);
+    var t = d.theme || {};
+    if (t.font) { document.body.style.fontFamily = '"' + t.font + '", sans-serif'; }
+    if (t.textColor) { lbl.style.color = t.textColor; input.style.color = t.textColor; }
+    if (t.background) { input.style.background = t.background; }
+    if (t.primary) {
+      var rgb = hexToRgb(t.primary);
+      input.addEventListener("focus", function () {
+        input.style.borderColor = t.primary;
+        input.style.boxShadow = "0 0 0 3px rgba(" + rgb + ",.15)";
+      });
+    }
+  });
+
+  function hexToRgb(hex) {
+    var m = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex || "");
+    return m ? (parseInt(m[1], 16) + ", " + parseInt(m[2], 16) + ", " + parseInt(m[3], 16)) : "29, 95, 173";
+  }
+
+  function submit() {
+    var v = input.value;
+    if (v.length === 6) send("streamlit:setComponentValue", { value: v, dataType: "json" });
+  }
+
+  input.addEventListener("input", function () {
+    var v = input.value.replace(/\D/g, "").slice(0, 6);
+    if (input.value !== v) input.value = v;   // 过滤非数字、截断到 6 位
+    if (v.length === 6) submit();              // 输满自动提交，无需回车/点击
+  });
+  input.addEventListener("keydown", function (e) {
+    if (e.key === "Enter") submit();
+  });
+
+  send("streamlit:componentReady", { apiVersion: API_VERSION });
+  updateHeight();
+  setTimeout(updateHeight, 400);
+  window.addEventListener("resize", updateHeight);
+  setTimeout(function () { try { input.focus(); } catch (_) {} }, 250);
+})();
+</script>
+</body>
+</html>

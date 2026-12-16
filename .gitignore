@@ -1,0 +1,19 @@
+.venv/
+data/
+config.toml
+__pycache__/
+*.pyc
+.DS_Store
+# Python 工具产物
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+# 日志与临时产物
+*.log
+data/sync.log
+# 打包产物
+dist/
+build/
+*.egg-info/

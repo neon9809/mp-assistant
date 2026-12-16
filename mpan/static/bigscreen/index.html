@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>公众号运营数据大屏</title>
+<!--
+  公众号运营数据大屏（mp-assistant v0.1.15）
+  信息架构四层：状态（页头）/ 判断（KPI 6 卡）/ 分析（4 图）/ 行动（5 榜 + 滚动条）。
+  档位与字号全部由主题包 layout 驱动：JS 判档（宽高比区间数值比较）→ #frame 的
+  data-tier / data-grid / data-compact / data-low / data-strip；CSS 只按属性选择器出栅格。
+  尺寸单位 --u 随物理视口缩放（1080p 1u≈10px，4K 1u≈20px），图表字号 = 主题设计像素 × u/10。
+  行为参数（刷新/轮播/夜间降亮度/低配降载）由服务端 settings 下发，主题包只管视觉。
+-->
+<link rel="stylesheet" href="static/index.css">
+</head>
+<body>
+<div id="frame" data-tier="standard" data-grid="three-col">
+  <div id="u-probe" aria-hidden="true"></div>
+  <header id="header" data-module="header">
+    <div class="hd-left">
+      <div class="brand-mark">析</div>
+      <div class="hd-title-wrap">
+        <h1 id="hd-title">公众号运营数据大屏</h1>
+        <div id="hd-sub" class="hd-sub">数据准备中</div>
+      </div>
+    </div>
+    <div class="hd-right">
+      <div class="hd-status">
+        <div class="hd-cell" id="st-reads-cell" title="入库以来可见累计，非账号全生命周期累计">
+          <span class="hd-k">累计阅读</span><span id="st-reads" class="hd-v">—</span>
+        </div>
+        <div class="hd-cell"><span class="hd-k">发文总数</span><span id="st-posts" class="hd-v">—</span></div>
+        <div class="hd-cell"><span class="hd-k">数据延迟</span><span id="st-delay" class="hd-v">—</span></div>
+        <div class="hd-cell"><span class="hd-k">同步状态</span><span id="st-sync" class="hd-v">—</span></div>
+      </div>
+      <div class="hd-cell"><span class="hd-k">数据截止</span><span id="hd-asof" class="hd-v">—</span></div>
+      <div class="hd-cell"><span class="hd-k">刷新于</span><span id="hd-gen" class="hd-v">—</span></div>
+      <div class="hd-cell hd-clock"><span id="hd-clock">--:--:--</span></div>
+      <div class="hd-cell hd-tags"><span id="hd-theme" class="hd-tag">—</span><span id="hd-tier" class="hd-tag tier">标准</span></div>
+    </div>
+  </header>
+
+  <section id="kpi" data-module="kpi" aria-label="核心指标"></section>
+
+  <section id="secondary" data-module="secondary" aria-label="次级指标"></section>
+
+  <main id="main" data-module="main">
+    <section id="channels" class="card">
+      <h2 class="card-title">渠道构成（本期 vs 上期 · 近 12 个月）</h2>
+      <div class="chart chart-main" id="chart-channels" data-chart-key="channels"></div>
+      <div class="chart chart-sub" id="chart-channels-trend" data-chart-key="channelsTrend"></div>
+      <div class="card-empty" hidden>暂无渠道数据</div>
+    </section>
+    <section id="categories" class="card">
+      <h2 class="card-title">分类效能（近 30 天）</h2>
+      <div class="chart" id="chart-categories" data-chart-key="categories"></div>
+      <div class="card-foot" id="categories-foot"></div>
+      <div class="card-empty" hidden>暂无分类数据</div>
+    </section>
+    <section id="mid1" class="card">
+      <h2 class="card-title">近 30 天增长趋势</h2>
+      <div class="chart" id="chart-trend" data-chart-key="trend"></div>
+      <div class="card-foot" id="trend-foot"></div>
+      <div class="card-empty" hidden>暂无趋势数据</div>
+    </section>
+    <section id="mid2" class="card">
+      <h2 class="card-title">推送传播生命周期（成熟文章中位）</h2>
+      <div class="chart" id="chart-lifecycle" data-chart-key="lifecycle"></div>
+      <div class="card-foot" id="lifecycle-foot"></div>
+      <div class="card-empty" hidden>暂无生命周期数据</div>
+    </section>
+    <section id="tops" class="card">
+      <h2 class="card-title">榜单轮播</h2>
+      <div id="tops-tabs" class="tops-tabs" role="tablist" aria-label="榜单切换"></div>
+      <div id="tops-note" class="tops-note"></div>
+      <div id="tops-body" class="tops-body" role="tabpanel" aria-label="榜单内容"></div>
+    </section>
+  </main>
+
+  <footer id="ticker" data-module="ticker" aria-label="最新发文">
+    <span class="ticker-label">最新发文</span>
+    <div class="ticker-viewport"><div id="ticker-track" class="ticker-track"></div></div>
+  </footer>
+</div>
+
+<div id="night-dim"></div>
+<div id="empty-state" hidden>
+  <div class="es-box">
+    <div class="es-title">暂无展示数据</div>
+    <div class="es-sub">尚未配置公众号或还没有同步过数据；请到看板管理面板完成配置与同步。</div>
+  </div>
+</div>
+
+<script src="static/lib/echarts.min.js"></script>
+<script src="static/index.js"></script>
+</body>
+</html>

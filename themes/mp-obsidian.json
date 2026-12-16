@@ -1,0 +1,40 @@
+{
+  "schema": "mp-assistant.bigscreen-theme/1",
+  "name": "mp-obsidian",
+  "label": "曜石黑（Obsidian）",
+  "tokens": {
+    "bg": "#0b0d12",
+    "panel": "#151a23",
+    "panel_border": "#2a3342",
+    "text": "#f2f5f9",
+    "text_dim": "#98a4b3",
+    "accent": "#2f81f7",
+    "series": [
+      "#2f81f7",
+      "#22c3a6",
+      "#f2b84b",
+      "#7c9cf5",
+      "#ef6a5a",
+      "#8b9bb4"
+    ],
+    "font_family": "'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif"
+  },
+  "echarts": {
+    "backgroundColor": "transparent",
+    "textStyle": {
+      "color": "#98a4b3"
+    },
+    "legend": {
+      "textStyle": {
+        "color": "#98a4b3"
+      }
+    },
+    "tooltip": {
+      "backgroundColor": "#151a23",
+      "borderColor": "#2a3342",
+      "textStyle": {
+        "color": "#f2f5f9"
+      }
+    }
+  }
+}

@@ -1,0 +1,40 @@
+{
+  "schema": "mp-assistant.bigscreen-theme/1",
+  "name": "mp-warm",
+  "label": "暖夜琥珀（Warm）",
+  "tokens": {
+    "bg": "#17110b",
+    "panel": "#241a11",
+    "panel_border": "#3f2d1d",
+    "text": "#fdf3e7",
+    "text_dim": "#c8ab8a",
+    "accent": "#e09543",
+    "series": [
+      "#e09543",
+      "#f26b4a",
+      "#7fb069",
+      "#d9b26f",
+      "#c9503c",
+      "#9c7c52"
+    ],
+    "font_family": "'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif"
+  },
+  "echarts": {
+    "backgroundColor": "transparent",
+    "textStyle": {
+      "color": "#c8ab8a"
+    },
+    "legend": {
+      "textStyle": {
+        "color": "#c8ab8a"
+      }
+    },
+    "tooltip": {
+      "backgroundColor": "#241a11",
+      "borderColor": "#3f2d1d",
+      "textStyle": {
+        "color": "#fdf3e7"
+      }
+    }
+  }
+}

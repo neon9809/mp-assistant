@@ -1,0 +1,40 @@
+{
+  "schema": "mp-assistant.bigscreen-theme/1",
+  "name": "mp-wechat",
+  "label": "微信绿（WeChat Green）",
+  "tokens": {
+    "bg": "#000000",
+    "panel": "#161414",
+    "panel_border": "#2b2727",
+    "text": "#f2f2f2",
+    "text_dim": "#a8a8a8",
+    "accent": "#07c160",
+    "series": [
+      "#319762",
+      "#61b892",
+      "#f2c14e",
+      "#4fa3ff",
+      "#ff8a3d",
+      "#b3bac6"
+    ],
+    "font_family": "'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif"
+  },
+  "echarts": {
+    "backgroundColor": "transparent",
+    "textStyle": {
+      "color": "#a8a8a8"
+    },
+    "legend": {
+      "textStyle": {
+        "color": "#a8a8a8"
+      }
+    },
+    "tooltip": {
+      "backgroundColor": "#161414",
+      "borderColor": "#2b2727",
+      "textStyle": {
+        "color": "#f2f2f2"
+      }
+    }
+  }
+}

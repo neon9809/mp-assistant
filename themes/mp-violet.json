@@ -1,0 +1,40 @@
+{
+  "schema": "mp-assistant.bigscreen-theme/1",
+  "name": "mp-violet",
+  "label": "深紫霓虹（Violet）",
+  "tokens": {
+    "bg": "#120b1f",
+    "panel": "#1c1230",
+    "panel_border": "#35254f",
+    "text": "#f4eefe",
+    "text_dim": "#b7a9d2",
+    "accent": "#a855f7",
+    "series": [
+      "#a855f7",
+      "#22d3ee",
+      "#f472b6",
+      "#818cf8",
+      "#fb923c",
+      "#c084fc"
+    ],
+    "font_family": "'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif"
+  },
+  "echarts": {
+    "backgroundColor": "transparent",
+    "textStyle": {
+      "color": "#b7a9d2"
+    },
+    "legend": {
+      "textStyle": {
+        "color": "#b7a9d2"
+      }
+    },
+    "tooltip": {
+      "backgroundColor": "#1c1230",
+      "borderColor": "#35254f",
+      "textStyle": {
+        "color": "#f4eefe"
+      }
+    }
+  }
+}

@@ -1,0 +1,20 @@
+# 构建上下文只带镜像需要的文件：加速传输，且含密钥/凭据的本地文件不进上下文。
+.git
+.venv
+venv
+.env
+__pycache__
+*.pyc
+.pytest_cache
+.ruff_cache
+data
+config
+config.toml
+*.db
+*.db-wal
+*.db-shm
+backups
+docs
+tests
+*.md
+!README.md

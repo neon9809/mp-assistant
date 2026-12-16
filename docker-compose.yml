@@ -1,0 +1,110 @@
+services:
+  # 一次性迁移：app/worker 等它成功后再启动，避免两容器并发 create_all / ALTER TABLE（审计 P1-6）。
+  # 旧库（v0.5 自动建表、未 stamp）也能处理：scripts/migrate.py 会先 stamp 初始版本再 upgrade。
+  #
+  # migrate 构建当前工作树一次，app/worker 只使用同一份本地镜像。
+  # GHCR 部署须显式添加 docker-compose.ghcr.yml。
+  migrate:
+    image: &local_image localhost/mp-assistant:local
+    pull_policy: build
+    build: .
+    command: ["python", "scripts/migrate.py"]
+    volumes:
+      - ./data:/app/data
+      - ./config:/app/config:ro   # config.toml 可选：放 config/config.toml；不提供则全部用管理面板配置
+    environment:
+      - TZ=Asia/Shanghai
+    restart: "no"
+
+  app:
+    image: *local_image
+    pull_policy: never
+    ports:
+      - "127.0.0.1:8501:8501"
+    volumes:
+      - ./data:/app/data
+      - ./config:/app/config:ro   # config.toml 可选：放 config/config.toml；不提供则全部用管理面板配置
+    environment:
+      - TZ=Asia/Shanghai
+      - MPAN_SKIP_MIGRATE=1
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://localhost:8501/_stcore/health',timeout=3).status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  worker:
+    image: *local_image
+    pull_policy: never
+    command: ["python", "-m", "mpan.worker"]
+    volumes:
+      - ./data:/app/data
+      - ./config:/app/config:ro   # config.toml 可选：放 config/config.toml；不提供则全部用管理面板配置
+    environment:
+      - TZ=Asia/Shanghai
+      - MPAN_SKIP_MIGRATE=1
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  # 检索 API（v0.1.12）：GET /api/v1/search，Bearer mpa_<key_id>_<secret> 鉴权。
+  # 明文 HTTP（需求方决策，内网部署）；密钥在管理面板「API 密钥」生成与吊销。
+  # 必须 python -m mpan.api 单实例运行：限流/配额计数在进程内存，多实例各自为政。
+  api:
+    image: *local_image
+    pull_policy: never
+    command: ["python", "-m", "mpan.api", "--host", "0.0.0.0", "--port", "8502"]
+    ports:
+      - "0.0.0.0:8502:8502"
+    volumes:
+      - ./data:/app/data
+      - ./config:/app/config:ro
+    environment:
+      - TZ=Asia/Shanghai
+      - MPAN_SKIP_MIGRATE=1
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://localhost:8502/api/v1/health',timeout=3).status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # 大屏服务（v0.1.14）：/bigscreen 静态页 + /api/v1/bs/{theme,data}，URL 只读 token 鉴权。
+  # 主题包在 data/themes/*.json（出厂 themes/ 首启自动落地）；行为配置在管理面板「大屏」。
+  # 必须 python -m mpan.bigscreen 单实例运行（token 首启生成后回写 settings.json，多实例会互踩）。
+  bigscreen:
+    image: *local_image
+    pull_policy: never
+    command: ["python", "-m", "mpan.bigscreen", "--host", "0.0.0.0", "--port", "8503"]
+    ports:
+      - "0.0.0.0:8503:8503"
+    volumes:
+      - ./data:/app/data
+      - ./config:/app/config:ro
+    environment:
+      - TZ=Asia/Shanghai
+      - MPAN_SKIP_MIGRATE=1
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://localhost:8503/api/v1/health',timeout=3).status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+# 备份：宿主机 cron 每天跑  docker compose exec -T app python scripts/backup_db.py 14
+#（脚本内含恢复校验；不再依赖 sqlite3 CLI）
+# 恢复旧备份 = 其后新建的 API Key 丢失、已吊销 Key 复活，恢复后须人工核对密钥列表
