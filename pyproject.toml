@@ -1,6 +1,6 @@
 [project]
 name = "mp-assistant"
-version = "0.1.17"
+version = "0.1.18"
 description = "微信公众号运营数据整合分析：官方接口同步、口径可信的分析看板、关键词、选题助手与 Word 月报"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -19,6 +19,7 @@ dependencies = [
     "python-docx>=1.1",
     "tomli>=2.0; python_version < '3.11'",
     "pyotp>=2.9",              # P1-10：TOTP 登录（此前未声明）
+    "qrcode[pil]>=7.4",        # TOTP 绑定二维码（与 requirements.txt 对齐；此前只在 requirements.txt 声明）
     "pydantic>=2.7",           # P0-7：系统边界响应契约
     "argon2-cffi>=23.1",       # P1-11：口令哈希
     "apscheduler>=3.10,<4",    # P1-9：每日 worker

@@ -5,6 +5,10 @@ v0.5.1（审计修复）：
 - P1-7 settings.json 损坏时顶部亮红横幅说明（不再静默降级）；
 - P2 榜单渠道列按 SCENES 名取，不再依赖 DataFrame 列序 df.columns[4:11]；
 - 系统状态页增加死信/空日/接口调用次数。
+v0.1.18（飞牛商店审核整改）：
+- 看板 TOTP 安全引导：管理员解锁后若既无当前 TOTP 也无永久跳过标记，必须当场绑定 TOTP 或逐字确认
+  风险声明后才渲染管理面板（逻辑在 admin_ui.render_security_onboarding）；
+- 绑定 / 解除 TOTP 后的结果提示（current_flash，带时效）。
 """
 from __future__ import annotations
 
@@ -24,6 +28,7 @@ for _p in (str(PROJECT), str(APP_DIR)):
         sys.path.insert(0, _p)
 
 from admin_ui import (  # noqa: E402
+    current_flash,
     gate_configured,
     is_authed,
     locked_page,
@@ -102,6 +107,8 @@ mpan_llm.configure(CONF.get("llm", {}))
 init_db()
 ensure_nodes()
 sync_trust(CONF)  # v0.5.3：读回浏览器信任令牌（1px 隐藏组件）
+if _flash := current_flash():  # v0.1.18：绑定 / 解除 TOTP、完成安全引导等结果提示（st.rerun 之后仍可见）
+    st.success(_flash)
 
 st.markdown("""<style>
 /* 隐藏侧栏与顶部原生 Header，全面改用横幅导航 */
@@ -165,8 +172,9 @@ div[data-testid="stVerticalBlockBorderWrapper"]{border-radius:16px;
 .st-key-main_nav button[aria-checked="true"]{color:#1D5FAD;border-bottom:2px solid #1D5FAD;}
 [data-testid="stSegmentedControl"] button[aria-checked="true"],
 [data-testid="stButtonGroup"] button[aria-checked="true"]{color:#1D5FAD;}
-/* 表单主按钮：保证白字 */
-[data-testid="stBaseButton-primaryFormSubmit"] p,[data-testid="stBaseButton-primary"] p{color:#FFFFFF !important;}
+/* 表单主按钮：保证白字。禁用态除外（v0.1.18）：浅色主题下禁用的主按钮底色近白，强制白字会让按钮文字消失 */
+[data-testid="stBaseButton-primaryFormSubmit"]:not(:disabled) p,
+[data-testid="stBaseButton-primary"]:not(:disabled) p{color:#FFFFFF !important;}
 </style>""", unsafe_allow_html=True)
 
 # ------------------------------------------------------------------ 登录门（v0.5.2 按页门禁）
@@ -418,7 +426,8 @@ if st.session_state.get("show_admin"):
 
 if not accts:
     st.header("连接第一个公众号")
-    st.write("先在服务器设置管理员密码，再添加公众号并同步数据。也可以先用模拟账号体验分析。")
+    st.write("先在服务器设置管理员密码并解锁「管理」，按引导完成看板安全设置（绑定 TOTP 动态码，或确认风险后跳过），"
+             "再添加公众号并同步数据。也可以先用模拟账号体验分析。")
     st.button("开始配置", type="primary", on_click=open_management, args=("公众号凭据",))
     st.stop()
 

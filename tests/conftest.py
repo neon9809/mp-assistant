@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import sys
 from pathlib import Path
 
@@ -9,6 +10,10 @@ import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
+
+# v0.1.18：看板 TOTP 安全引导的「永久跳过」标记。夹具默认视为管理员已完成引导——绝大多数用例与引导无关；
+# 引导专项用例（test_v0118_onboarding.py）自行改写 auth 段，从全新状态起步。
+ONBOARDING_SKIPPED = {"version": 1, "accepted_at": "2026-01-01T00:00:00+08:00"}
 
 
 @pytest.fixture(autouse=True)
@@ -22,6 +27,8 @@ def _tmp_env(tmp_path, monkeypatch):
     (root / "config.toml").write_text(
         '[app]\ndb_url = "unused"\n\n[[accounts]]\nname = "测试号"\nappid = ""\nsecret = ""\nmock = true\n',
         encoding="utf-8")
+    (root / "data" / "settings.json").write_text(
+        json.dumps({"auth": {"totp_onboarding_skip": ONBOARDING_SKIPPED}}), encoding="utf-8")
     from mpan.db import reset_engine, reset_ro_engine
     reset_engine()
     reset_ro_engine()
@@ -41,7 +48,9 @@ def _tmp_env(tmp_path, monkeypatch):
 
 @pytest.fixture()
 def unlock_admin():
-    """在临时项目配置管理员密码，经真实 UI 解锁，不注入会话凭证。"""
+    """在临时项目配置管理员密码，经真实 UI 解锁，不注入会话凭证。
+
+    默认带永久跳过标记（见 ONBOARDING_SKIPPED），解锁后直达管理任务。"""
     from mpan.ingest import set_admin_password
 
     password = "test-admin-password"

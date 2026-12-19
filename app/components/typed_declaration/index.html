@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<!--
+  typed_declaration：逐字输入框（mp-assistant v0.1.18）——用于看板 TOTP 安全引导的「逐字风险确认」。
+  静态自定义组件（无需构建），消息协议同 totp_input：
+    componentReady(apiVersion=1) → 等待 render(args.label / args.value / theme) → 输入时 setComponentValue(value)。
+  拦截 paste、drop，以及 beforeinput 的 insertFromPaste / insertFromPasteAsQuotation / insertFromDrop；
+  输入法组字（composition）期间的中间态不上报，也不打断中文输入。
+  这只用于保证正常的知情确认交互，不是安全边界：浏览器开发者工具可以绕过，服务端始终做完整字符串校验。
+  render 的 args.value 只在首次渲染时回填（草稿来自服务端会话）；之后不再覆盖正在输入的内容。
+-->
+<style>
+  html, body { margin: 0; padding: 0; background: transparent; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  .lbl { display: block; font-size: 14px; color: #31333F; margin: 0 0 6px 1px; visibility: hidden; }
+  .lbl.show { visibility: visible; }
+  textarea {
+    display: block; width: 100%; box-sizing: border-box; min-height: 128px;
+    border: 1px solid #C8CDD4; border-radius: 8px; background: #FFFFFF; resize: none; overflow: hidden;
+    padding: 10px 12px; font-family: inherit; font-size: 15px; line-height: 1.75; color: #31333F;
+    outline: none; transition: border-color .12s, box-shadow .12s;
+  }
+  textarea::placeholder { color: #9AA3AF; }
+  textarea:focus { border-color: #1D5FAD; box-shadow: 0 0 0 3px rgba(29, 95, 173, .15); }
+  .hint { min-height: 20px; margin-top: 5px; font-size: 13px; color: #B3261E; visibility: hidden; }
+  .hint.show { visibility: visible; }
+</style>
+</head>
+<body>
+  <label class="lbl" id="lbl"></label>
+  <textarea id="decl" rows="4" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
+            wrap="soft" placeholder="在此手动逐字输入"></textarea>
+  <div class="hint" id="hint" role="alert">请逐字输入，不能复制粘贴</div>
+
+<script>
+(function () {
+  var API_VERSION = 1;
+  var BLOCKED_INPUT = { insertFromPaste: 1, insertFromPasteAsQuotation: 1, insertFromDrop: 1 };
+  function send(type, data) {
+    window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, data || {}), "*");
+  }
+  function setFrameHeight(px) {
+    send("streamlit:setFrameHeight", { height: px });
+    try { window.parent.parent.postMessage({ type: "streamlit:setFrameHeight", height: px }, "*"); } catch (_) {}
+  }
+
+  var lbl = document.getElementById("lbl");
+  var input = document.getElementById("decl");
+  var hint = document.getElementById("hint");
+  var composing = false;     // 输入法正在组字
+  var firstRender = true;
+  var hideTimer = null;
+
+  function updateHeight() {
+    // 高度 = 标签 + 间距 + 自适应增高的输入框 + 提示行（提示行始终占位，出现时不跳动）
+    input.style.height = "auto";
+    input.style.height = input.scrollHeight + "px";
+    var px = (lbl.classList.contains("show") ? lbl.offsetHeight + 8 : 0) + input.offsetHeight + hint.offsetHeight + 8;
+    setFrameHeight(px);
+  }
+
+  function emit() {
+    send("streamlit:setComponentValue", { value: input.value, dataType: "json" });
+  }
+
+  function warn() {
+    hint.classList.add("show");
+    clearTimeout(hideTimer);
+    hideTimer = setTimeout(function () { hint.classList.remove("show"); }, 4000);
+  }
+
+  // ---- 禁止粘贴 / 拖放（交互保证，不是安全边界）----
+  input.addEventListener("paste", function (e) { e.preventDefault(); warn(); });
+  input.addEventListener("drop", function (e) { e.preventDefault(); warn(); });
+  input.addEventListener("beforeinput", function (e) {
+    if (BLOCKED_INPUT[e.inputType]) { e.preventDefault(); warn(); }
+  });
+
+  // ---- 输入上报：输入法组字过程中的中间态不上报 ----
+  input.addEventListener("compositionstart", function () { composing = true; });
+  input.addEventListener("compositionend", function () { composing = false; updateHeight(); emit(); });
+  input.addEventListener("input", function (e) {
+    updateHeight();
+    if (composing || e.isComposing) return;
+    emit();
+  });
+  input.addEventListener("keydown", function (e) {
+    // 声明是单段文字：回车不换行。组字过程中的回车是「上屏候选词」，不能拦（keyCode 229 为部分浏览器的组字键）。
+    if (e.key === "Enter" && !composing && !e.isComposing && e.keyCode !== 229) e.preventDefault();
+  });
+
+  // 主题与参数来自父窗口的 render 消息
+  window.addEventListener("message", function (e) {
+    var d = e.data;
+    if (!d || d.type !== "streamlit:render") return;
+    var args = d.args || {};
+    if (args.label) { lbl.textContent = args.label; lbl.classList.add("show"); }
+    if (typeof args.placeholder === "string") { input.placeholder = args.placeholder; }
+    if (firstRender) {
+      // 只在首次渲染回填草稿；之后的 render 不覆盖正在输入的内容
+      firstRender = false;
+      input.value = typeof args.value === "string" ? args.value : "";
+    }
+    var t = d.theme || {};
+    if (t.font) { document.body.style.fontFamily = '"' + t.font + '", sans-serif'; }
+    if (t.textColor) {
+      lbl.style.color = t.textColor;
+      input.style.color = t.textColor;
+      // 文字颜色跟随主题，输入框底色必须与之下配：深色主题（浅色文字）用深色底，否则会是「白底浅字」看不清
+      if (luminance(t.textColor) >= 128) {
+        input.style.background = "#262730";
+        input.style.borderColor = "#5A5C66";
+        hint.style.color = "#FF8A80";
+      }
+    }
+    updateHeight();
+    requestAnimationFrame(updateHeight);
+  });
+
+  function luminance(hex) {
+    var m = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex || "");
+    return m ? 0.299 * parseInt(m[1], 16) + 0.587 * parseInt(m[2], 16) + 0.114 * parseInt(m[3], 16) : 0;
+  }
+
+  send("streamlit:componentReady", { apiVersion: API_VERSION });
+  updateHeight();
+  setTimeout(updateHeight, 400);
+  window.addEventListener("resize", updateHeight);
+})();
+</script>
+</body>
+</html>

@@ -60,7 +60,8 @@ app/
   rank_boards.py     完整榜单弹窗、CSV 与安全文件名等复用逻辑
   ui_charts.py       Plotly 图表（CHART_STYLE 统一样式）
   admin_ui.py        管理面板（凭据/词表/同步/学期/安全/API 密钥/LLM/专题榜单/报告导出）
-  components/        totp_input（自动提交验证码）、trust_store（信任令牌 localStorage）
+  components/        totp_input（自动提交验证码）、trust_store（信任令牌 localStorage）、
+                     typed_declaration（逐字输入框：拦截粘贴 / 拖放，不打断输入法组字）
 scripts/
   migrate.py         幂等迁移入口（空库 / v0.5 旧库 / 已 stamp 库都能跑；Docker 入口调用）
   backup_db.py       SQLite 在线备份（backup API → gzip → 恢复校验 → 保留 14 天）
@@ -102,6 +103,12 @@ tests/               pytest 套件（见 §5）
 ### 3.5 安全模型
 
 - TOTP 动态码（推荐）+ 按页门禁 + 信任期（HMAC 令牌存浏览器 localStorage）；
+- 看板 TOTP 安全引导（v0.1.18）：管理员解锁后既无当前 TOTP 也无永久跳过标记（`auth.totp_onboarding_skip`）
+  时，`render_admin_dialog` 只渲染引导，不渲染管理任务与账号添加；判定函数 `onboarding_needed(conf)`。
+  绑定与解除在安全页和引导中共用 `totp_start_binding` / `totp_bind` / `render_totp_binding`；
+  解除走 `unbind_totp`：先 `rotate_server_key("admin.key")` 再清空 `totp_secret`（全实例登录吊销）。
+  逐字声明只存常量 `TOTP_SKIP_DECLARATION`，展示与 `declaration_matches()` 校验同源；防粘贴只是交互保证，
+  服务端始终校验完整字符串；
 - 管理员密码 Argon2 独立存储；登录限流；审计日志；
 - settings.json 原子写 0600；正文抓取域名白名单 + 重定向校验；
 - API Key 为高熵随机令牌，数据库只存服务端 HMAC-SHA256；按账号限制检索作用域，吊销即时生效；
@@ -142,6 +149,7 @@ python -m pytest tests/test_search.py tests/test_api_service.py  # 检索内核�
 | test_llm_classify | LLM 分类与规则降级 |
 | test_topic_boards | 专题榜单（创建/重名/成员增删/删除级联） |
 | test_app_smoke / test_v052_pages | AppTest 冒烟 + 按页门禁 |
+| test_v0118_onboarding | 安全引导判定与分页、绑定 / 跳过互斥、逐字声明校验、解除绑定全实例吊销 |
 | test_nav_constants | 页名常量、导航位置，禁止数字下标回潮 |
 | test_search / test_search_page | AND/OR、排序分页、片段坐标、缺失正文、CSV |
 | test_api_keys / test_admin_api_keys | Key 创建、HMAC 校验、作用域、吊销、迁移与模型同构 |
@@ -175,6 +183,10 @@ alembic revision --autogenerate -m "..."    # 改模型后生成迁移
 - 渠道大类 collapse 时构建新 DataFrame（"其他"既是场景名又是大类名，原地 drop 会把自己删掉）；
 - 页面分支使用 `PAGE_*` 页名常量，不得恢复 `NAV[0]` / `PAGES[5]` 等数字下标；
 - AppTest 没有 segmented_control 完整交互能力：检索页等导航级验证靠单元测试页面函数＋真实浏览器实测；
+- AppTest（Streamlit 1.50）另有两处局限，写「换页后继续操作」的用例时注意：① 元素树不截断变短页面的尾部旧控件，
+  同一实例再次 `run()` 会因控件状态已清理而 `KeyError`——用同一份会话状态新开实例继续（见
+  `test_v0118_onboarding._continue`）；② `segmented_control` 渲染过的实例无法把状态带入下一轮（抛 `ValueError`），
+  看板页之后还要点击的用例需把它打成空桩。自定义组件的 JS 行为 AppTest 不执行，必须在真实浏览器里实测；
 - 敏感值（AppSecret/Key/密码）永不打印、永不入库、永不提交。
 
 ## 8. 发布流程

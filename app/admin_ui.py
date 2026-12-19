@@ -11,14 +11,20 @@ v0.5.2：按页门禁（auth.totp_pages）；TOTP 输满自动提交。
 v0.5.3：信任设备令牌（mpan.security.TrustTokens）——验证后 30 分钟免验证，当天第 3 次 → 3 天，
         5 天内第 5 次 → 30 天，一天不活跃重新计算；管理员密码记住 1 天。
         令牌经 1px 隐藏组件 components/trust_store 存在浏览器 localStorage，服务端签名校验。
+v0.1.18：看板 TOTP 安全引导——管理员解锁后若既无当前 TOTP 也无永久跳过标记，必须当场绑定 TOTP、
+        或逐字输入风险声明后永久跳过，才会渲染管理面板（含账号添加）。安全页与安全引导共用一套
+        TOTP 绑定逻辑；绑定后当前会话平滑切到门禁启用态；解除 TOTP 时轮换 admin.key 并清空
+        totp_secret，执行全实例登录吊销。防粘贴输入框是 components/typed_declaration。
 """
 from __future__ import annotations
 
 import datetime as dt
 import hmac
+import html
 import json
 import time
 from pathlib import Path
+from typing import Optional
 
 import pandas as pd
 import streamlit as st
@@ -26,16 +32,20 @@ import streamlit as st
 from mpan import jobs
 from mpan import llm as mpan_llm
 from mpan.config import audit_log, load_config, load_settings, save_settings, sync_start
-from mpan.constants import DATA_ORIGIN, PAGES
+from mpan.constants import APP_NAME, DATA_ORIGIN, PAGES
 from mpan.db import Article, SyncRun, session
 from mpan.ingest import SyncLocked, reset_dead_letters, sync_account, sync_lock, yesterday
 from mpan.report import export_monthly
 from mpan.security import (
+    TOTP_ONBOARDING_DECLARATION_VERSION,
+    TOTP_SKIP_KEY,
     TRUST_TOUCH_EVERY,
     LoginRateLimiter,
     TrustTokens,
     hash_password,
     needs_upgrade,
+    rotate_server_key,
+    totp_skip_acknowledged,
     verify_password,
 )
 
@@ -89,6 +99,94 @@ def verify_totp(secret: str, code: str) -> bool:
         return False
 
 
+# ---------------------------------------------------------------- TOTP 绑定（v0.1.18：安全页与安全引导共用）
+# 待绑定密钥只存会话、确认前不落盘；两个场景各用一套会话键，互不串状态。
+TOTP_PENDING_KEY = {"security": "totp_new_secret", "onboarding": "__ob_totp_secret"}
+TOTP_CODE_KEY = {"security": "totp_code", "onboarding": "__ob_totp_code"}
+
+# 团队共享与二维码保管提示：只出现在真正生成二维码的绑定页，不在前置说明页重复展示。
+TOTP_SHARED_HINTS = (
+    "请妥善保存本二维码。如有多位团队成员需要访问，请由每位成员在自己的验证器中扫描同一二维码添加。"
+    "绑定完成后，本页面不再显示二维码和完整密钥；未保存时，需要由 NAS 管理员查询服务端配置，"
+    "或解除绑定后重新生成。重新绑定后，所有团队成员均须改用新二维码。",
+    "该二维码等同于团队共享的看板登录凭据，请仅通过可信渠道分发。成员退出团队或二维码疑似泄露时，"
+    "应及时重新绑定，并向保留访问权限的成员分发新二维码。",
+)
+
+
+def totp_provisioning_uri(secret: str, account: str) -> str:
+    """验证器里的条目显示为「mp-assistant:<账号>」；全新安装先做引导、还没有账号时用应用名
+    （pyotp 对空名字会写成「Secret」）。"""
+    import pyotp
+    return pyotp.TOTP(secret).provisioning_uri(name=str(account or "").strip() or APP_NAME,
+                                               issuer_name="mp-assistant")
+
+
+def totp_qr_png(uri: str) -> bytes:
+    import io
+
+    import qrcode
+    qr = qrcode.QRCode(box_size=4, border=2)
+    qr.add_data(uri)
+    qr.make()
+    buf = io.BytesIO()
+    qr.make_image().save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def totp_start_binding(ctx: str) -> str:
+    """生成新的待绑定密钥（只存会话，确认前不落盘）；重新生成会替换上一个未确认的密钥。"""
+    import pyotp
+    secret = pyotp.random_base32()
+    st.session_state[TOTP_PENDING_KEY[ctx]] = secret
+    st.session_state.pop(TOTP_CODE_KEY[ctx], None)
+    return secret
+
+
+def totp_clear_pending(ctx: str) -> None:
+    """清理待绑定状态：待绑定密钥与已输入的动态码。"""
+    st.session_state.pop(TOTP_PENDING_KEY[ctx], None)
+    st.session_state.pop(TOTP_CODE_KEY[ctx], None)
+
+
+def totp_bind(ctx: str, code: str, acc_name: str) -> bool:
+    """校验动态码并落盘绑定；成功返回 True（配置缓存与待绑定状态已清理）。错误动态码不能完成绑定。"""
+    secret = str(st.session_state.get(TOTP_PENDING_KEY[ctx], "") or "")
+    if not secret or not verify_totp(secret, code):
+        return False
+    s = load_settings()
+    s.setdefault("auth", {})["totp_secret"] = secret
+    save_settings(s)
+    audit_log("bind-totp", acc_name)
+    st.cache_data.clear()
+    totp_clear_pending(ctx)
+    return True
+
+
+def render_totp_binding(ctx: str, acc_name: str) -> str:
+    """实际二维码绑定页的共用部分：二维码、手动密钥、otpauth URI、团队共享与二维码保管提示、动态码输入框。
+
+    返回当前输入的动态码；「确认绑定 / 取消 / 上一步」由调用方按场景摆放。
+    """
+    secret = str(st.session_state.get(TOTP_PENDING_KEY[ctx], "") or "")
+    if not secret:
+        return ""
+    uri = totp_provisioning_uri(secret, acc_name)
+    c_qr, c_key = st.columns([1, 1.4])
+    with c_qr:
+        st.image(totp_qr_png(uri), caption="验证器 App 扫码")
+    with c_key:
+        st.caption("无法扫码时手动录入密钥：")
+        st.code(secret)
+        st.caption("otpauth URI：")
+        st.code(uri)
+    with st.container(border=True):
+        for hint in TOTP_SHARED_HINTS:
+            st.caption(hint)
+    return str(st.text_input("输入 App 当前显示的 6 位动态码确认绑定", max_chars=6,
+                             key=TOTP_CODE_KEY[ctx]) or "")
+
+
 # ---------------------------------------------------------------- 信任令牌（v0.5.3）
 def trust_tokens(conf: dict):
     return TrustTokens.from_conf(conf) if gate_configured(conf) else None
@@ -139,7 +237,9 @@ def sync_trust(conf: dict) -> None:
     tk = trust_tokens(conf)
     if tk is None:
         st.session_state.setdefault("__trust_raw__", "{}")
+        _flush_token_writes_without_gate()
         return
+    st.session_state.pop("__trust_hold__", None)
     now = dt.datetime.now()
     tok = st.session_state.get("__trust__")
     if tok:
@@ -179,6 +279,47 @@ def sync_trust(conf: dict) -> None:
 def trust_waited() -> bool:
     """浏览器组件是否已回报过（首次加载前先不画登录门，避免闪一下）。"""
     return "__trust_raw__" in st.session_state
+
+
+def _flush_token_writes_without_gate() -> None:
+    """无看板门禁时没有令牌要读回，但「写入 / 清除浏览器令牌」的指令仍须送达（v0.1.18）。
+
+    解除 TOTP 后门禁可能随之关闭，残留的旧令牌要在这一轮交给 trust_store 从 localStorage 清掉。
+    组件若只渲染一轮，可能在 iframe 处理完写入前就被下一次 rerun 卸载，所以再多保留一轮。
+    """
+    sending = ("__trust_out__" in st.session_state) or ("__admin_out__" in st.session_state)
+    hold = st.session_state.pop("__trust_hold__", False)
+    if not sending and not hold:
+        return
+    if sending:
+        st.session_state["__trust_hold__"] = True
+    _trust_component("__trust_store__",
+                     trust=st.session_state.pop("__trust_out__", None) if sending else None,
+                     admin=st.session_state.pop("__admin_out__", None) if sending else None)
+
+
+_FLASH_KEY = "__flash__"
+_FLASH_TTL_S = 8
+
+
+def set_flash(msg: str) -> None:
+    """跨 rerun 的结果提示：设置后 8 秒内的每一轮都显示，到期自动消失。
+
+    不能只显示一轮——绑定 / 解除后浏览器令牌组件写完 localStorage 会回报并触发一次自动 rerun，
+    只显示一轮的提示会在不到一秒内被冲掉。
+    """
+    st.session_state[_FLASH_KEY] = (msg, time.time())
+
+
+def current_flash() -> str:
+    """取出仍在有效期内的提示；已过期的顺手清除。"""
+    item = st.session_state.get(_FLASH_KEY)
+    if not item:
+        return ""
+    if time.time() - item[1] > _FLASH_TTL_S:
+        st.session_state.pop(_FLASH_KEY, None)
+        return ""
+    return str(item[0])
 
 
 def _mark_authed(conf: dict) -> None:
@@ -778,6 +919,249 @@ def _bigscreen_panel(conf: dict) -> None:
         st.success("已保存；大屏端下一次拉数（按刷新间隔）自动生效。")
 
 
+# ---------------------------------------------------------------- 看板 TOTP 安全引导（v0.1.18）
+OB_STEP = "__ob_step"                # explain → guide → bind / declare
+OB_DECL_DRAFT = "__ob_decl_draft"    # 声明输入草稿：只存会话（返回上一页不丢），不落盘
+OB_SKIP_LABEL = "我已理解该项目的安全门禁机制，选择暂不绑定"
+
+# 永久跳过前必须逐字输入的风险声明。页面展示与服务端校验共用这一个常量，保证「所见即所输」。
+TOTP_SKIP_DECLARATION = (
+    "我理解，不绑定一次性验证码（TOTP）并将服务端口直接映射到公网，相关页面展示的数据将不受访问密码限制，"
+    "互联网上的任何访问者都有权查看这些数据。我已认识到不绑定 TOTP 的风险。"
+    "我确认，本部署实例仅在安全、可信的内部网络中使用；"
+    "我明白，该内部网络中的任何设备均有权访问相关页面并查看其中数据。"
+    "我决定不绑定一次性验证码TOTP，并承担由此风险产生的后果。"
+)
+
+
+def onboarding_needed(conf: dict) -> bool:
+    """安全引导判定：有当前 TOTP 或永久跳过标记 → 正常管理面板；两者都没有 → 安全引导。
+
+    不看是否已有公众号、是否第一个账号、是否新装、是否配置访问密码、历史上是否绑定过——
+    新实例、老实例、解除过 TOTP 的实例用同一判断。
+    """
+    return not (_has_totp(conf) or totp_skip_acknowledged(conf))
+
+
+def declaration_matches(typed: str) -> bool:
+    """声明的服务端权威校验：仅允许去除首尾空白，中间文字、空格、标点必须完全一致。"""
+    return str(typed or "").strip() == TOTP_SKIP_DECLARATION
+
+
+def accept_totp_onboarding_skip(acc_name: str = "") -> None:
+    """写入永久跳过标记：原子写入 0600；只存声明版本与确认时间，不保存用户输入的声明正文。"""
+    s = load_settings()
+    s.setdefault("auth", {})[TOTP_SKIP_KEY] = {
+        "version": TOTP_ONBOARDING_DECLARATION_VERSION,
+        "accepted_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
+    save_settings(s)
+    audit_log("totp-onboarding-skip", f"version={TOTP_ONBOARDING_DECLARATION_VERSION} account={acc_name or '-'}")
+    st.cache_data.clear()
+
+
+def _ob_reset() -> None:
+    for k in (OB_STEP, OB_DECL_DRAFT):
+        st.session_state.pop(k, None)
+
+
+def _ob_set_step(step: str) -> None:
+    """on_click 回调只改状态：回调里 st.rerun() 是空操作并会弹出警告，脚本在回调后本来就会重跑。"""
+    st.session_state[OB_STEP] = step
+
+
+def _ob_go(step: str) -> None:
+    """非回调路径（按钮点击后 inline 处理）：改状态并立即重跑。"""
+    _ob_set_step(step)
+    st.rerun()
+
+
+def _ob_start_bind() -> None:
+    """进入二维码页即生成新的待绑定密钥（每次进入换一个，未确认的旧密钥作废）。"""
+    st.session_state[OB_STEP] = "bind"
+    totp_start_binding("onboarding")
+
+
+def _adopt_gate_enabled_session(conf: dict) -> None:
+    """绑定 TOTP 后门禁即刻启用，当前会话的类型随之改变——这里做平滑切换，不让管理员被锁在外面。
+
+    conf 须为绑定后重新读取的配置。
+    - 看板：旧信任令牌按新密钥签名必已失效；刚核对过动态码即已证明持有验证器，直接签发新的看板信任令牌；
+    - 管理员：无门禁时的管理员凭证只存在服务端会话（session_only），门禁启用后不再被接受——该会话本身
+      已验证过管理员密码，换发门禁启用后的管理员令牌（与其他设备一样记住 1 天）。
+    """
+    _mark_authed(conf)
+    if not st.session_state.get("__admin_tok__"):
+        tok = TrustTokens.from_conf(conf).mint_admin(dt.datetime.now(), _current_admin_hash())
+        st.session_state["__admin_tok__"] = tok
+        st.session_state["__admin_out__"] = tok
+    st.session_state.pop("__admin__", None)
+
+
+def unbind_totp(acc_name: str = "") -> None:
+    """解除 TOTP 并执行全实例登录吊销（v0.1.18）。
+
+    1. 先原子轮换 data/admin.key：所有旧管理员令牌失效——本浏览器与其他设备记住的 1 天令牌，以及无看板
+       门禁时保存在各服务端会话里的 session_only 令牌。先吊销再解除：中途失败时 TOTP 仍在，不会留下
+       「已解除但未吊销」的半完成状态；
+    2. 清空 auth.totp_secret：看板派生签名密钥随之变化，所有浏览器持有的旧看板信任令牌自动失效；
+    3. 当前设备立即退出：清会话令牌，并通知浏览器清 localStorage 与本页临时状态。
+    不影响大屏只读 token、检索 API Key、公众号凭据；永久跳过标记不受影响。
+    """
+    rotate_server_key("admin.key")
+    s = load_settings()
+    s.setdefault("auth", {})["totp_secret"] = ""
+    save_settings(s)
+    audit_log("unbind-totp", f"{acc_name or '-'}（已执行全实例登录吊销：看板信任令牌 + 管理员令牌）")
+    st.cache_data.clear()
+    for k in ("__trust__", "__trust_prev__", "__admin_tok__", "__admin__", "__admin_pw__"):
+        st.session_state.pop(k, None)
+    st.session_state["__trust_out__"] = ""
+    st.session_state["__admin_out__"] = ""
+    totp_clear_pending("security")
+    totp_clear_pending("onboarding")
+    _ob_reset()
+    st.session_state["show_admin"] = False
+    set_flash("已解除 TOTP 绑定。所有设备的看板信任与管理员登录均已失效，本设备已退出。")
+    st.rerun()
+
+
+def _ob_stepper(step: str) -> None:
+    """页眉进度：① 安全机制说明 → ② TOTP 使用方法 → ③ 二选一：绑定 TOTP / 逐字风险确认。"""
+    current = {"explain": 1, "guide": 2}.get(step, 3)
+    names = ["① 安全机制说明", "② 什么是 TOTP、如何添加", "③ 二选一：绑定 TOTP / 逐字风险确认"]
+    cells = [f'<span style="{"font-weight:700;color:#1D5FAD;" if i == current else "color:#7A89A0;"}">{n}</span>'
+             for i, n in enumerate(names, 1)]
+    st.markdown('<div style="display:flex;gap:18px;flex-wrap:wrap;font-size:13px;padding:4px 0 10px;">'
+                + "".join(cells) + "</div>", unsafe_allow_html=True)
+
+
+def _ob_page_explain() -> None:
+    """分页一：两种保护各自负责什么。本页只提供「下一步」。"""
+    with st.container(border=True):
+        st.markdown("**管理员密码：保护管理操作**")
+        st.write("管理员密码是必须初始化的管理凭据，用于保护管理工作区。只有持有管理员密码，才能管理公众号凭据、"
+                 "执行数据同步、创建或吊销 API 密钥、修改大屏配置以及调整安全设置。")
+        st.warning("管理员密码只负责保护管理操作。仅设置管理员密码，不会限制其他访问者查看业务页面。")
+    with st.container(border=True):
+        st.markdown("**TOTP 动态验证码：保护业务页面的查看权限**")
+        st.write("TOTP 用于保护业务页面的查看权限。启用后，访问受保护的总览、榜单、检索、系统状态等页面，"
+                 "需要输入验证器当前显示的六位动态码。保护范围可以按页面配置。")
+        st.write("团队多人使用时，由每位成员在自己的验证器中添加同一绑定二维码。")
+    st.info("接下来二选一：当场绑定 TOTP；或逐字输入风险声明，确认后跳过。两条路选其一即可，不需要先后完成。")
+    st.button("下一步", type="primary", key="__ob_next", on_click=_ob_set_step, args=("guide",))
+
+
+def _ob_page_guide() -> None:
+    """分页二：什么是 TOTP、怎么往验证器里加。本页不展示二维码及保管提示。"""
+    st.markdown("**什么是 TOTP？**")
+    st.write("简单说，就是手机验证器中每隔约 30 秒自动更换的六位动态码。首次使用时，用验证器扫描二维码完成绑定；"
+             "以后访问受保护页面时，打开手机验证器，把当前显示的六位数字填入即可，不需要接收短信。")
+    st.divider()
+    st.markdown("**苹果用户**")
+    st.write("iOS 18 及以上版本可使用 iPhone 自带的“密码”App，无需安装其他应用。")
+    st.write("首次绑定时，可使用 iPhone 相机扫描绑定页面显示的二维码并按提示添加；也可以打开“密码”App，"
+             "选择本项目条目，轻点“编辑 → 设置验证码”，手动输入设置密钥。以后需要验证时，打开该项目即可查看"
+             "当前验证码。")
+    st.markdown("[查看苹果官方操作说明](https://support.apple.com/zh-cn/guide/iphone/ipha6173c19f/ios)")
+    st.caption("苹果官方文档包含相机扫码、手动输入设置密钥和查看验证码的操作步骤。")
+    st.divider()
+    st.markdown("**安卓用户**")
+    st.write("推荐使用 Aegis Authenticator。它免费开源，支持 TOTP、二维码添加、本地加密存储与备份。")
+    st.write("安装并打开 Aegis，首次使用按提示设置保险库密码。点击右下角“＋”，选择“扫描二维码”，扫描绑定页面"
+             "显示的二维码。添加完成后，点击本项目条目即可查看或复制当前六位动态码。以后访问受保护页面时，"
+             "打开 Aegis 查看即可，无需重复扫码。")
+    st.markdown("[Aegis 官方网站](https://getaegis.app/)　｜　[源代码](https://github.com/beemdevelopment/Aegis)"
+                "　｜　[F-Droid 安装页](https://f-droid.org/packages/com.beemdevelopment.aegis/)")
+    st.caption("请仅从上述官方渠道下载，不要安装来源不明的修改版 APK。换手机前请使用加密备份功能。")
+    b1, b2, b3 = st.columns([1, 1, 2.4])
+    with b1:
+        st.button("上一步", key="__ob_back_guide", on_click=_ob_set_step, args=("explain",))
+    with b2:
+        st.button("绑定 TOTP", type="primary", key="__ob_to_bind", on_click=_ob_start_bind)
+    with b3:
+        st.button(OB_SKIP_LABEL, key="__ob_to_declare", on_click=_ob_set_step, args=("declare",))
+
+
+def _ob_page_bind(acc_name: str) -> None:
+    """实际二维码绑定页：验证成功即完成，不出现风险声明、不写跳过标记。"""
+    if not st.session_state.get(TOTP_PENDING_KEY["onboarding"]):
+        totp_start_binding("onboarding")          # 没有待绑定密钥却停在本页（如刷新后）：重新生成
+    st.write("用验证器扫描下方二维码（或手动录入密钥），再输入验证器当前显示的六位动态码完成绑定。")
+    code_in = render_totp_binding("onboarding", acc_name)
+    b1, b2, _ = st.columns([1, 1.6, 3])
+    with b1:
+        if st.button("上一步", key="__ob_bind_back"):
+            totp_clear_pending("onboarding")
+            _ob_go("guide")
+    with b2:
+        if st.button("确认绑定", type="primary", key="__ob_bind_confirm"):
+            if totp_bind("onboarding", code_in, acc_name):
+                _adopt_gate_enabled_session(load_config())
+                set_flash("TOTP 绑定成功，看板门禁已生效：受保护页面现在需要输入动态码。")
+                _ob_reset()
+                st.rerun()
+            st.error("验证码不对或已过期，请重试")
+
+
+def _ob_page_declare(acc_name: str) -> None:
+    """分页三：逐字风险确认。只有输入与声明完全一致并最终确认，才写入永久跳过标记。"""
+    st.write("选择暂不绑定前，请完整阅读以下声明，并在下方逐字输入：")
+    st.markdown('<div style="color:#B3261E;font-weight:700;line-height:1.9;background:#FFF7F6;'
+                'border:1px solid #F0C4C0;border-radius:10px;padding:12px 16px;">'
+                + html.escape(TOTP_SKIP_DECLARATION) + "</div>", unsafe_allow_html=True)
+    st.info("请逐字输入上述声明，不能复制粘贴。")
+    draft = str(st.session_state.get(OB_DECL_DRAFT, "") or "")
+    typed = _typed_declaration_component("__ob_decl_input", "逐字输入上述声明", value=draft)
+    if typed is not None and str(typed) != draft:
+        draft = st.session_state[OB_DECL_DRAFT] = str(typed)   # 草稿只留在会话里，不落盘
+    matched = declaration_matches(draft)
+    b1, b2, _ = st.columns([1, 1.6, 3])
+    with b1:
+        st.button("上一步", key="__ob_back_declare", on_click=_ob_set_step, args=("guide",))
+    with b2:
+        if st.button("确认并永久跳过", type="primary", key="__ob_skip_confirm", disabled=not matched):
+            if declaration_matches(draft):                    # 服务端权威校验，不依赖前端限制
+                accept_totp_onboarding_skip(acc_name)
+                set_flash("已记录你的选择：暂不绑定 TOTP。之后可随时在「安全」页绑定，绑定立即生效。")
+                _ob_reset()
+                st.rerun()
+
+
+def render_security_onboarding(acc_name: str) -> None:
+    """管理员解锁后的安全引导：没有当前 TOTP 也没有永久跳过标记时，代替管理面板渲染。"""
+    step = st.session_state.get(OB_STEP) or "explain"
+    st.subheader("看板安全设置")
+    st.caption("管理员密码已经保护了管理操作；业务页面（总览、榜单等）的查看权限需要 TOTP 动态验证码来保护。"
+               "请选择绑定 TOTP，或确认风险后跳过。")
+    _ob_stepper(step)
+    if step == "bind":
+        _ob_page_bind(acc_name)
+    elif step == "declare":
+        _ob_page_declare(acc_name)
+    elif step == "guide":
+        _ob_page_guide()
+    else:
+        _ob_page_explain()
+
+
+def _typed_declaration_component(key: str, label: str, value: str = "") -> Optional[str]:
+    """禁止粘贴 / 拖放的逐字输入框（自定义组件 typed_declaration）；组件不可用时退回普通多行输入。
+
+    前端拦截只用于保证正常的知情确认交互，浏览器开发者工具仍可绕过——服务端始终执行完整字符串校验。
+    """
+    try:
+        import streamlit.components.v1 as components
+        path = Path(__file__).resolve().parent / "components" / "typed_declaration"
+        if not (path / "index.html").exists():
+            raise FileNotFoundError(str(path))
+        comp = components.declare_component("typed_declaration", path=str(path))
+        return comp(key=key, label=label, value=value, default=None)
+    except Exception:
+        return st.text_area(label, value=value, key=key + "_fallback", max_chars=len(TOTP_SKIP_DECLARATION) + 2,
+                            placeholder="请手动逐字输入")
+
+
 def render_admin_dialog(acc_name: str, conf: dict):
     """通过门禁后，仅执行选中的管理任务。"""
     # v0.1.2：加了 gate_configured 条件——fresh start（未配置任何认证）时不再出现
@@ -800,6 +1184,11 @@ def render_admin_dialog(acc_name: str, conf: dict):
             _admin_init(acc_name)
         else:
             _admin_unlock(conf, acc_name)
+        return
+
+    # v0.1.18 安全引导：没有当前 TOTP 也没有永久跳过标记时，不渲染管理任务和账号添加界面
+    if onboarding_needed(conf):
+        render_security_onboarding(acc_name)
         return
 
     # v0.1.6：无任何账号时只显示账号管理（新增/删除），引导用户创建第一个账号；
@@ -1099,63 +1488,37 @@ def render_admin_dialog(acc_name: str, conf: dict):
 
         st.divider()
         st.subheader("TOTP 动态验证码")
-        import pyotp
         cur_totp = str((conf.get("auth") or {}).get("totp_secret", "") or "").replace(" ", "")
         if cur_totp:
             st.caption("已绑定：看板登录需输入验证器 App 的 6 位动态码。换手机请先解除再重新绑定。")
-            st.caption("解除后若无管理员密码 / 访问密码，看板将处于无保护状态，请确认后再操作。")
+            st.caption("解除后若没有设置访问密码，看板将处于无保护状态；解除会立即吊销所有设备的看板信任"
+                       "与管理员登录，本设备将退出。请确认后再操作。")
             if st.button("解除绑定", key="totp_unbind"):
-                s = load_settings()
-                s.setdefault("auth", {})["totp_secret"] = ""
-                save_settings(s)
-                audit_log("unbind-totp", acc_name)
-                st.cache_data.clear()
-                st.success("已解除绑定")
-                st.rerun()
+                unbind_totp(acc_name)
         else:
+            if totp_skip_acknowledged(conf):
+                accepted = str(((conf.get("auth") or {}).get(TOTP_SKIP_KEY) or {}).get("accepted_at", "") or "")
+                st.caption("已选择永久跳过首次安全引导"
+                           + (f"（{accepted[:10]}）" if accepted else "")
+                           + "：业务页面不再提示绑定，仍可随时在下方绑定 TOTP，绑定立即生效。")
             st.caption("未绑定。建议先设置管理员密码，再绑定 TOTP。绑定后看板登录需输入"
                        "验证器 App（Google Authenticator / 1Password 等）的 6 位动态码，立即生效。")
             if st.button("生成绑定密钥", type="primary", key="totp_gen"):
-                st.session_state["totp_new_secret"] = pyotp.random_base32()
-                st.session_state.pop("totp_code", None)
-            new_sec = str(st.session_state.get("totp_new_secret", "") or "")
-            if new_sec:
-                import io as _io
-
-                import qrcode
-                uri = pyotp.TOTP(new_sec).provisioning_uri(name=acc_name, issuer_name="mp-assistant")
-                qr = qrcode.QRCode(box_size=4, border=2)
-                qr.add_data(uri)
-                qr.make()
-                buf = _io.BytesIO()
-                qr.make_image().save(buf, format="PNG")
-                c_qr, c_key = st.columns([1, 1.4])
-                with c_qr:
-                    st.image(buf.getvalue(), caption="验证器 App 扫码")
-                with c_key:
-                    st.caption("无法扫码时手动录入密钥：")
-                    st.code(new_sec)
-                    st.caption("otpauth URI：")
-                    st.code(uri)
-                code_in = st.text_input("输入 App 当前显示的 6 位动态码确认绑定",
-                                        max_chars=6, key="totp_code")
+                totp_start_binding("security")
+                st.rerun()
+            code_in = render_totp_binding("security", acc_name)
+            if st.session_state.get(TOTP_PENDING_KEY["security"]):
                 cb1, cb2 = st.columns([1, 1])
                 with cb1:
                     if st.button("确认绑定", type="primary", key="totp_confirm"):
-                        if pyotp.TOTP(new_sec).verify(str(code_in).strip(), valid_window=1):
-                            s = load_settings()
-                            s.setdefault("auth", {})["totp_secret"] = new_sec
-                            save_settings(s)
-                            audit_log("bind-totp", acc_name)
-                            st.cache_data.clear()
-                            st.session_state.pop("totp_new_secret", None)
-                            st.success("绑定成功，立即生效")
+                        if totp_bind("security", code_in, acc_name):
+                            _adopt_gate_enabled_session(load_config())
+                            set_flash("绑定成功，立即生效：看板登录需输入动态码。")
                             st.rerun()
-                        else:
-                            st.error("验证码不对或已过期，请重试")
+                        st.error("验证码不对或已过期，请重试")
                 with cb2:
                     if st.button("取消", key="totp_cancel"):
-                        st.session_state.pop("totp_new_secret", None)
+                        totp_clear_pending("security")
                         st.rerun()
 
     # ---------------------------------------------------------------- LLM 配置（v0.5.4）

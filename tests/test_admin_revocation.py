@@ -4,7 +4,7 @@ import subprocess
 import sys
 
 import pytest
-from conftest import PROJECT_ROOT
+from conftest import ONBOARDING_SKIPPED, PROJECT_ROOT
 from streamlit.testing.v1 import AppTest
 
 from mpan.config import _root, load_config, save_settings
@@ -18,8 +18,9 @@ def test_password_change_revokes_sessions(account, monkeypatch, gated, writer):
     monkeypatch.syspath_prepend(str(PROJECT_ROOT / "app"))
     import admin_ui
 
-    if gated:
-        save_settings({"auth": {"password": "dashboard", "totp_pages": []}})
+    if gated:  # v0.1.18：本用例只验证改密吊销，保留永久跳过标记以免停在安全引导
+        save_settings({"auth": {"password": "dashboard", "totp_pages": [],
+                                "totp_onboarding_skip": ONBOARDING_SKIPPED}})
     set_admin_password("before-change")
     cached = load_config()
 

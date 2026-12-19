@@ -56,7 +56,8 @@ _DEFAULTS: Dict[str, Any] = {
     "fetch": {"body_delay_seconds": 3},
     "periods": {},
     "auth": {"totp_secret": "", "password": "", "debug_noauth": False,
-             "totp_pages": list(PAGES)},   # v0.5.2：需要验证才可见的页面，默认全部；v0.5.3：session_hours 由信任令牌策略取代
+             "totp_pages": list(PAGES),   # v0.5.2：需要验证才可见的页面，默认全部；v0.5.3：session_hours 由信任令牌策略取代
+             "totp_onboarding_skip": None},  # v0.1.18：已逐字确认风险声明并永久跳过安全引导时为 {"version", "accepted_at"}
     # v0.1.14：大屏行为配置（视觉在主题包 themes/*.json；这里只管行为与暴露面）
     "bigscreen": {
         "token": "",                # 空 = 大屏服务首启自动生成并回写 settings.json

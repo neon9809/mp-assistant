@@ -3,6 +3,8 @@
 - 优先 Argon2id（argon2-cffi）；未安装时退回 stdlib PBKDF2-HMAC-SHA256（20 万次迭代）。
 - 哈希串自带格式前缀，verify 兼容两种格式与旧版 salt$sha256 格式（命中后应升级重哈希）。
 - TrustTokens：验证后的分级免验证期（30 分钟 / 3 天 / 30 天，一天不活跃重置），管理员 1 天。
+- v0.1.18：rotate_server_key（原子轮换签名密钥，解除 TOTP 时的全实例登录吊销）；
+  totp_skip_acknowledged（看板 TOTP 安全引导的永久跳过标记）。
 """
 from __future__ import annotations
 
@@ -154,6 +156,56 @@ def _server_key(name: str) -> bytes:
     if len(key) != 32:
         raise ValueError(f"{name}: invalid signing key")
     return key
+
+
+def rotate_server_key(name: str) -> None:
+    """原子轮换服务端签名密钥（v0.1.18）：新 32 字节随机值经「同目录临时文件 + fsync + os.replace」落盘。
+
+    替换是单一原子步骤，不存在「旧密钥已删、新密钥未建」的窗口；完成后旧密钥签发的令牌全部立即失效。
+    解除 TOTP 时用它轮换 admin.key，吊销所有设备的管理员登录（看板信任令牌随 totp_secret 变化自行失效）。
+    """
+    path = _root() / "data" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(secrets.token_bytes(32))
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    try:
+        # 目录项也落盘：掉电重启后不会退回旧密钥（旧令牌重新有效）。Windows 等不支持打开目录的平台忽略。
+        dir_fd = os.open(str(path.parent), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- 看板 TOTP 安全引导（v0.1.18）
+# 管理员解锁后若既没有当前 TOTP、也没有永久跳过标记，必须「当场绑定 TOTP」或「逐字确认风险声明后永久跳过」。
+# 标记落在 settings.json 的 auth.totp_onboarding_skip = {"version": 1, "accepted_at": "ISO 8601"}。
+TOTP_ONBOARDING_DECLARATION_VERSION = 1
+TOTP_SKIP_KEY = "totp_onboarding_skip"
+
+
+def totp_skip_acknowledged(conf: dict) -> bool:
+    """部署者是否已逐字确认风险声明并永久跳过 TOTP 安全引导。
+
+    只读取当前标记：不看绑定历史、账号数量、是否新装、是否配置访问密码；标记一经写入，不因重启、
+    换浏览器、管理员改密、绑定或解除 TOTP 而失效。声明版本仅用于审计，版本变化默认不使旧确认失效。
+    """
+    mark = (conf.get("auth") or {}).get(TOTP_SKIP_KEY)
+    return isinstance(mark, dict) and bool(str(mark.get("accepted_at", "") or "").strip())
 
 
 def trust_key(conf: dict) -> bytes:
